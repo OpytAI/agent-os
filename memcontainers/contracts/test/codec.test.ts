@@ -1,3 +1,4 @@
+import { BROWSER_OP_PAGES_GOTO, OPERATIONS } from "../gen/browser.gen.js";
 import {
   decodeDirEntries,
   decodeExecRequest,
@@ -273,6 +274,19 @@ function llbCodecs(): void {
   );
 }
 
+function browserOperations(): void {
+  assert(OPERATIONS.length === 11, "browser operation count");
+  const goto = OPERATIONS.find((operation) => operation.name === BROWSER_OP_PAGES_GOTO);
+  assert(goto?.class === "unsafe", "pages.goto class");
+  assert(goto?.request === "BrowserGotoRequest", "pages.goto request");
+  assert(goto?.response === "BrowserPage", "pages.goto response");
+  assert(goto?.facts.join(",") === "url", "pages.goto facts");
+  const list = OPERATIONS.find((operation) => operation.name === "pages.list");
+  assert(list?.class === "pure", "pages.list class");
+  assert(list?.request === null, "pages.list request");
+}
+
 controlCodecs();
 llbCodecs();
+browserOperations();
 console.log("contracts generated message codecs are canonical and fail closed");

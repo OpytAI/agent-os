@@ -6,7 +6,7 @@ defmodule AgentOS.Contracts.Browser do
   def protocol_version, do: @protocol_version
   @browser_kind "browser"
   def browser_kind, do: @browser_kind
-  @browser_contract_digest "sha256:467c154dc423f6db81ceabce046c3044e2ca7dd780b4fbb3eb3e26fa29f83fca"
+  @browser_contract_digest "sha256:c21a4762f1ee9be5ce163181e8e1553e7e297abf89d18b3432e7bd3c0ea03bcd"
   def browser_contract_digest, do: @browser_contract_digest
   @browser_runner_profile "browser"
   def browser_runner_profile, do: @browser_runner_profile
@@ -50,6 +50,7 @@ defmodule AgentOS.Contracts.Browser do
   def browser_wait_network_idle, do: @browser_wait_network_idle
   @browser_wait_commit 4
   def browser_wait_commit, do: @browser_wait_commit
+
   @browser_op_pages_list "pages.list"
   def browser_op_pages_list, do: @browser_op_pages_list
   @browser_op_pages_goto "pages.goto"
@@ -73,6 +74,22 @@ defmodule AgentOS.Contracts.Browser do
   @browser_op_computer_scroll "computer.scroll"
   def browser_op_computer_scroll, do: @browser_op_computer_scroll
 
+  @doc "What a consumer must know about each operation."
+  def operations do
+    [
+      %{name: "pages.list", class: "pure", request: nil, response: "BrowserPages", facts: [], errors: []},
+      %{name: "pages.goto", class: "unsafe", request: "BrowserGotoRequest", response: "BrowserPage", facts: ["url"], errors: []},
+      %{name: "pages.title", class: "pure", request: "BrowserPageTarget", response: "BrowserString", facts: [], errors: []},
+      %{name: "pages.text", class: "pure", request: "BrowserLocatorRequest", response: "BrowserString", facts: [], errors: []},
+      %{name: "pages.click", class: "unsafe", request: "BrowserLocatorRequest", response: nil, facts: ["page_url", "selector"], errors: []},
+      %{name: "pages.fill", class: "unsafe", request: "BrowserFillRequest", response: nil, facts: ["page_url", "selector"], errors: []},
+      %{name: "computer.screenshot", class: "pure", request: "BrowserScreenshotRequest", response: "BrowserBytes", facts: [], errors: []},
+      %{name: "computer.click", class: "unsafe", request: "BrowserPointRequest", response: nil, facts: ["page_url", "point"], errors: []},
+      %{name: "computer.type", class: "unsafe", request: "BrowserTypeRequest", response: nil, facts: ["page_url"], errors: []},
+      %{name: "computer.key", class: "unsafe", request: "BrowserKeyRequest", response: nil, facts: ["page_url", "key"], errors: []},
+      %{name: "computer.scroll", class: "unsafe", request: "BrowserScrollRequest", response: nil, facts: ["page_url"], errors: []},
+    ]
+  end
 
   defp field!(map, key) do
     case field(map, key, :__mc_missing__) do

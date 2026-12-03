@@ -2,7 +2,7 @@
 local M = {}
 M.PROTOCOL_VERSION = 1
 M.BROWSER_KIND = "browser"
-M.BROWSER_CONTRACT_DIGEST = "sha256:467c154dc423f6db81ceabce046c3044e2ca7dd780b4fbb3eb3e26fa29f83fca"
+M.BROWSER_CONTRACT_DIGEST = "sha256:c21a4762f1ee9be5ce163181e8e1553e7e297abf89d18b3432e7bd3c0ea03bcd"
 M.BROWSER_RUNNER_PROFILE = "browser"
 M.BROWSER_VERSION = 1
 M.BROWSER_DEFAULT_TIMEOUT_SECONDS = 300
@@ -24,6 +24,7 @@ M.BROWSER_WAIT_LOAD = 1
 M.BROWSER_WAIT_DOM_CONTENT_LOADED = 2
 M.BROWSER_WAIT_NETWORK_IDLE = 3
 M.BROWSER_WAIT_COMMIT = 4
+
 M.BROWSER_OP_PAGES_LIST = "pages.list"
 M.BROWSER_OP_PAGES_GOTO = "pages.goto"
 M.BROWSER_OP_PAGES_TITLE = "pages.title"
@@ -35,7 +36,19 @@ M.BROWSER_OP_COMPUTER_CLICK = "computer.click"
 M.BROWSER_OP_COMPUTER_TYPE = "computer.type"
 M.BROWSER_OP_COMPUTER_KEY = "computer.key"
 M.BROWSER_OP_COMPUTER_SCROLL = "computer.scroll"
-
+M.OPERATIONS = {
+  ["pages.list"] = { class = "pure", response = "BrowserPages", facts = {  }, errors = {  } },
+  ["pages.goto"] = { class = "unsafe", request = "BrowserGotoRequest", response = "BrowserPage", facts = { "url" }, errors = {  } },
+  ["pages.title"] = { class = "pure", request = "BrowserPageTarget", response = "BrowserString", facts = {  }, errors = {  } },
+  ["pages.text"] = { class = "pure", request = "BrowserLocatorRequest", response = "BrowserString", facts = {  }, errors = {  } },
+  ["pages.click"] = { class = "unsafe", request = "BrowserLocatorRequest", facts = { "page_url", "selector" }, errors = {  } },
+  ["pages.fill"] = { class = "unsafe", request = "BrowserFillRequest", facts = { "page_url", "selector" }, errors = {  } },
+  ["computer.screenshot"] = { class = "pure", request = "BrowserScreenshotRequest", response = "BrowserBytes", facts = {  }, errors = {  } },
+  ["computer.click"] = { class = "unsafe", request = "BrowserPointRequest", facts = { "page_url", "point" }, errors = {  } },
+  ["computer.type"] = { class = "unsafe", request = "BrowserTypeRequest", facts = { "page_url" }, errors = {  } },
+  ["computer.key"] = { class = "unsafe", request = "BrowserKeyRequest", facts = { "page_url", "key" }, errors = {  } },
+  ["computer.scroll"] = { class = "unsafe", request = "BrowserScrollRequest", facts = { "page_url" }, errors = {  } },
+}
 
 local function byte(bytes, at)
   local v = string.byte(bytes, at)

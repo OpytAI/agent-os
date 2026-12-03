@@ -5,7 +5,7 @@ protocol-version 1
 
 string-constant "BROWSER_KIND" value="browser"
 // SHA-256 of this contract with the digest declaration itself omitted.
-string-constant "BROWSER_CONTRACT_DIGEST" value="sha256:467c154dc423f6db81ceabce046c3044e2ca7dd780b4fbb3eb3e26fa29f83fca"
+string-constant "BROWSER_CONTRACT_DIGEST" value="sha256:c21a4762f1ee9be5ce163181e8e1553e7e297abf89d18b3432e7bd3c0ea03bcd"
 string-constant "BROWSER_RUNNER_PROFILE" value="browser"
 
 constant "BROWSER_VERSION" value=1
@@ -30,17 +30,6 @@ constant "BROWSER_WAIT_DOM_CONTENT_LOADED" value=2
 constant "BROWSER_WAIT_NETWORK_IDLE" value=3
 constant "BROWSER_WAIT_COMMIT" value=4
 
-string-constant "BROWSER_OP_PAGES_LIST" value="pages.list"
-string-constant "BROWSER_OP_PAGES_GOTO" value="pages.goto"
-string-constant "BROWSER_OP_PAGES_TITLE" value="pages.title"
-string-constant "BROWSER_OP_PAGES_TEXT" value="pages.text"
-string-constant "BROWSER_OP_PAGES_CLICK" value="pages.click"
-string-constant "BROWSER_OP_PAGES_FILL" value="pages.fill"
-string-constant "BROWSER_OP_COMPUTER_SCREENSHOT" value="computer.screenshot"
-string-constant "BROWSER_OP_COMPUTER_CLICK" value="computer.click"
-string-constant "BROWSER_OP_COMPUTER_TYPE" value="computer.type"
-string-constant "BROWSER_OP_COMPUTER_KEY" value="computer.key"
-string-constant "BROWSER_OP_COMPUTER_SCROLL" value="computer.scroll"
 
 message "BrowserViewport" id=1 version=1 {
   field "width" type="u32"
@@ -124,4 +113,36 @@ message "BrowserString" id=15 version=1 {
 
 message "BrowserBytes" id=16 version=1 {
   field "value" type="bytes"
+}
+
+// What the kind can be asked to do. `class` says what repeating an operation does;
+// `fact` names what a host can state about a request before it runs.
+operation "pages.list" class="pure" response="BrowserPages"
+operation "pages.goto" class="unsafe" request="BrowserGotoRequest" response="BrowserPage" {
+  fact "url"
+}
+operation "pages.title" class="pure" request="BrowserPageTarget" response="BrowserString"
+operation "pages.text" class="pure" request="BrowserLocatorRequest" response="BrowserString"
+operation "pages.click" class="unsafe" request="BrowserLocatorRequest" {
+  fact "page_url"
+  fact "selector"
+}
+operation "pages.fill" class="unsafe" request="BrowserFillRequest" {
+  fact "page_url"
+  fact "selector"
+}
+operation "computer.screenshot" class="pure" request="BrowserScreenshotRequest" response="BrowserBytes"
+operation "computer.click" class="unsafe" request="BrowserPointRequest" {
+  fact "page_url"
+  fact "point"
+}
+operation "computer.type" class="unsafe" request="BrowserTypeRequest" {
+  fact "page_url"
+}
+operation "computer.key" class="unsafe" request="BrowserKeyRequest" {
+  fact "page_url"
+  fact "key"
+}
+operation "computer.scroll" class="unsafe" request="BrowserScrollRequest" {
+  fact "page_url"
 }

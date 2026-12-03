@@ -24,6 +24,7 @@ _EXT = {
     "ts": "ts",
     "elixir": "ex",
     "luau": "luau",
+    "luau_types": "types.luau",
     "c": "h",
     "md": "md",
     "asyncapi": "asyncapi.yaml",
@@ -88,6 +89,13 @@ def abi_library(name, contract, langs, extra_contracts = []):
                 visibility = ["//visibility:public"],
             )
             build_test(name = "%s_c_build_test" % name, targets = [":%s_c" % name])
+        elif lang == "luau_types":
+            # A types-only module the analyzer reads; images and tests take the fresh output.
+            native.filegroup(
+                name = "%s_luau_types" % name,
+                srcs = [":%s" % gen],
+                visibility = ["//visibility:public"],
+            )
         elif lang == "luau":
             # Luau projections are VFS source consumed by the real /bin/luau in image E2E tests.
             # Keep a named target so images/libraries depend on the fresh action output, never gen/.

@@ -36,10 +36,16 @@ fn str_bytes(out: &mut Vec<u8>, value: &str) {
 
 #[test]
 fn native_frame_limit_rejects_oversized_input_before_parsing() {
-    let frame = EffectCancel { original_event_id: 17 }.encode();
+    let frame = EffectCancel {
+        original_event_id: 17,
+    }
+    .encode();
     assert_eq!(EffectCancel::decode(&frame).unwrap().original_event_id, 17);
     let oversized = vec![0_u8; EFFECT_CANCEL_MAX_FRAME_BYTES + 1];
-    assert_eq!(EffectCancel::decode(&oversized), Err(EmbedderWireError::TooLarge));
+    assert_eq!(
+        EffectCancel::decode(&oversized),
+        Err(EmbedderWireError::TooLarge)
+    );
 }
 
 fn non_canonical_exec_request_frame() -> Vec<u8> {
@@ -279,4 +285,38 @@ fn llb_codecs_are_canonical_and_fail_closed() {
         Definition::decode(&trailing),
         Err(LlbWireError::TrailingBytes)
     );
+}
+
+/// A kind's operations say what repeating them does and what they carry.
+#[test]
+fn browser_operations_are_described() {
+    use browser_rust::{BROWSER_OP_PAGES_GOTO, BROWSER_OP_PAGES_LIST, OPERATIONS};
+
+    assert_eq!(OPERATIONS.len(), 11);
+    let find = |name: &str| {
+        OPERATIONS
+            .iter()
+            .find(|operation| operation.name == name)
+            .unwrap_or_else(|| panic!("operation {name} is missing"))
+    };
+    let list = find(BROWSER_OP_PAGES_LIST);
+    assert_eq!(list.class, "pure");
+    assert_eq!(list.request, None);
+    assert_eq!(list.response, Some("BrowserPages"));
+    assert!(list.facts.is_empty());
+
+    let goto = find(BROWSER_OP_PAGES_GOTO);
+    assert_eq!(goto.class, "unsafe");
+    assert_eq!(goto.request, Some("BrowserGotoRequest"));
+    assert_eq!(goto.response, Some("BrowserPage"));
+    assert_eq!(goto.facts, ["url"]);
+
+    for operation in OPERATIONS {
+        assert!(
+            ["pure", "idempotent", "unsafe", "wait"].contains(&operation.class),
+            "{} has class {}",
+            operation.name,
+            operation.class
+        );
+    }
 }

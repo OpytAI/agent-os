@@ -4,7 +4,7 @@
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const BROWSER_KIND: &str = "browser";
-pub const BROWSER_CONTRACT_DIGEST: &str = "sha256:467c154dc423f6db81ceabce046c3044e2ca7dd780b4fbb3eb3e26fa29f83fca";
+pub const BROWSER_CONTRACT_DIGEST: &str = "sha256:c21a4762f1ee9be5ce163181e8e1553e7e297abf89d18b3432e7bd3c0ea03bcd";
 pub const BROWSER_RUNNER_PROFILE: &str = "browser";
 pub const BROWSER_VERSION: u32 = 1;
 pub const BROWSER_DEFAULT_TIMEOUT_SECONDS: u32 = 300;
@@ -26,6 +26,7 @@ pub const BROWSER_WAIT_LOAD: u32 = 1;
 pub const BROWSER_WAIT_DOM_CONTENT_LOADED: u32 = 2;
 pub const BROWSER_WAIT_NETWORK_IDLE: u32 = 3;
 pub const BROWSER_WAIT_COMMIT: u32 = 4;
+
 pub const BROWSER_OP_PAGES_LIST: &str = "pages.list";
 pub const BROWSER_OP_PAGES_GOTO: &str = "pages.goto";
 pub const BROWSER_OP_PAGES_TITLE: &str = "pages.title";
@@ -38,6 +39,29 @@ pub const BROWSER_OP_COMPUTER_TYPE: &str = "computer.type";
 pub const BROWSER_OP_COMPUTER_KEY: &str = "computer.key";
 pub const BROWSER_OP_COMPUTER_SCROLL: &str = "computer.scroll";
 
+/// What a consumer must know about one operation.
+pub struct Operation {
+    pub name: &'static str,
+    pub class: &'static str,
+    pub request: Option<&'static str>,
+    pub response: Option<&'static str>,
+    pub facts: &'static [&'static str],
+    pub errors: &'static [&'static str],
+}
+
+pub const OPERATIONS: &[Operation] = &[
+    Operation { name: BROWSER_OP_PAGES_LIST, class: "pure", request: None, response: Some("BrowserPages"), facts: &[], errors: &[] },
+    Operation { name: BROWSER_OP_PAGES_GOTO, class: "unsafe", request: Some("BrowserGotoRequest"), response: Some("BrowserPage"), facts: &["url"], errors: &[] },
+    Operation { name: BROWSER_OP_PAGES_TITLE, class: "pure", request: Some("BrowserPageTarget"), response: Some("BrowserString"), facts: &[], errors: &[] },
+    Operation { name: BROWSER_OP_PAGES_TEXT, class: "pure", request: Some("BrowserLocatorRequest"), response: Some("BrowserString"), facts: &[], errors: &[] },
+    Operation { name: BROWSER_OP_PAGES_CLICK, class: "unsafe", request: Some("BrowserLocatorRequest"), response: None, facts: &["page_url", "selector"], errors: &[] },
+    Operation { name: BROWSER_OP_PAGES_FILL, class: "unsafe", request: Some("BrowserFillRequest"), response: None, facts: &["page_url", "selector"], errors: &[] },
+    Operation { name: BROWSER_OP_COMPUTER_SCREENSHOT, class: "pure", request: Some("BrowserScreenshotRequest"), response: Some("BrowserBytes"), facts: &[], errors: &[] },
+    Operation { name: BROWSER_OP_COMPUTER_CLICK, class: "unsafe", request: Some("BrowserPointRequest"), response: None, facts: &["page_url", "point"], errors: &[] },
+    Operation { name: BROWSER_OP_COMPUTER_TYPE, class: "unsafe", request: Some("BrowserTypeRequest"), response: None, facts: &["page_url"], errors: &[] },
+    Operation { name: BROWSER_OP_COMPUTER_KEY, class: "unsafe", request: Some("BrowserKeyRequest"), response: None, facts: &["page_url", "key"], errors: &[] },
+    Operation { name: BROWSER_OP_COMPUTER_SCROLL, class: "unsafe", request: Some("BrowserScrollRequest"), response: None, facts: &["page_url"], errors: &[] },
+];
 extern crate alloc;
 use alloc::collections::BTreeMap;
 use alloc::string::String;

@@ -4,8 +4,8 @@ load("@aspect_rules_js//js:defs.bzl", "js_library", "js_test")
 # import the contract (BRIDGE_IMPORTS / CONTROL_EXPORTS / errnos / tier ordinals) BY NAME with no deep
 # relative reach into gen/. One subpath export per descriptor (see package.json).
 load("@aspect_rules_js//npm:defs.bzl", "npm_package")
-load("@rules_rust//rust:defs.bzl", "rust_test")
 load("@rules_cc//cc:defs.bzl", "cc_test")
+load("@rules_rust//rust:defs.bzl", "rust_test")
 
 # The generated TS descriptors compiled into ONE consumable lib — the JS host (hosts/js) and @mc/core
 # wire their `env` bridge + `mc_ctl_*` export lookup from these (BRIDGE_IMPORTS / CONTROL_EXPORTS /
@@ -51,7 +51,9 @@ exports_files([
     # dropped `usingnamespace`, so a re-export skin isn't viable).
     "gen/mc.gen.zig",
     "gen/browser.gen.luau",
+    "gen/browser.gen.types.luau",
     "gen/sidecar.gen.luau",
+    "gen/sidecar.gen.types.luau",
 ])
 
 filegroup(
@@ -164,6 +166,7 @@ abi_library(
         "ts",
         "elixir",
         "luau",
+        "luau_types",
     ],
 )
 
@@ -175,6 +178,7 @@ abi_library(
         "ts",
         "elixir",
         "luau",
+        "luau_types",
     ],
 )
 
@@ -205,7 +209,11 @@ abi_library(
 abi_library(
     name = "embedder",
     contract = "embedder.kdl",
-    langs = ["rust", "c", "md"],
+    langs = [
+        "rust",
+        "c",
+        "md",
+    ],
 )
 
 mc_ts_project(
@@ -244,6 +252,7 @@ rust_test(
     srcs = ["test/codec_test.rs"],
     edition = "2021",
     deps = [
+        ":browser_rust",
         ":ctl_rust",
         ":embedder_rust",
         ":llb_rust",

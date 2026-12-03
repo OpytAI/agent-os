@@ -30,6 +30,7 @@ rust_e2e_test(
     srcs = _E2E_SRCS,
     crate_root = "src/lib.rs",
     data = [
+        "//memcontainers/contracts:gen/browser.gen.types.luau",  # the analyzer checks a program against a kind's generated types
         "//memcontainers/images:base",  # rootfs + sh/pkgfsd/git/tools (the boot + kernel/control-channel tests)
         "//memcontainers/images:loom",  # posix + /bin/luau — the Luau domain-tool boot e2e
         "//memcontainers/images:loom_agent_plan",  # loom + the first downstream luauc product and exact sources

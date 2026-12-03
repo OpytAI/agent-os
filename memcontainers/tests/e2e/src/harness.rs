@@ -32,7 +32,7 @@ const MAX_TICKS_PER_OP: usize = 200_000;
 const MAX_TICKS_PER_HEAVY_OP: usize = 12_000_000;
 
 /// Locate a `data`-dep artifact in the test's runfiles by its workspace-relative path.
-fn runfile(path: &str) -> Vec<u8> {
+pub fn runfile(path: &str) -> Vec<u8> {
     let r = runfiles::Runfiles::create().expect("runfiles unavailable");
     let p = r
         .rlocation(path)

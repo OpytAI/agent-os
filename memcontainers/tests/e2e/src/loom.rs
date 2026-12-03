@@ -1307,6 +1307,50 @@ fn luau_check_passes_clean() {
     );
 }
 
+/// The types a contract generates for a kind are what the analyzer holds a program to: a call
+/// that fits an operation's request passes, and one that does not is reported before it runs.
+#[test]
+fn luau_check_holds_a_program_to_generated_operation_types() {
+    let types = String::from_utf8(crate::harness::runfile(
+        "_main/memcontainers/contracts/gen/browser.gen.types.luau",
+    ))
+    .expect("the generated browser types are text");
+    let types = types
+        .strip_suffix("return {}\n")
+        .expect("the types module ends by returning nothing");
+    let program = |call: &str| {
+        format!(
+            "{types}local function run(browser: Operations)\n    local page = browser[\"pages.goto\"]({call})\n    print(page.id)\nend\nprint(run)\n"
+        )
+    };
+
+    let mut s = boot_loom();
+    s.host
+        .write_file(
+            "/demo/browser_ok.luau",
+            program("{ page_id = \"p1\", url = \"https://example.test\", wait_until = 1 }")
+                .as_bytes(),
+        )
+        .expect("seed /demo/browser_ok.luau");
+    let out = s.run_for_output("luau --check /demo/browser_ok.luau");
+    assert!(
+        !out.to_lowercase().contains("error"),
+        "a request that fits the operation passes:\n{out}"
+    );
+
+    s.host
+        .write_file(
+            "/demo/browser_bad.luau",
+            program("{ page_id = \"p1\", url = 7, wait_until = 1 }").as_bytes(),
+        )
+        .expect("seed /demo/browser_bad.luau");
+    let out = s.run_for_output("luau --check /demo/browser_bad.luau");
+    assert!(
+        out.contains("/demo/browser_bad.luau:"),
+        "a request that does not fit the operation is reported:\n{out}"
+    );
+}
+
 /// A strict type error: luau-analyze reports it as file:line:col (here line 2 — the bad assignment).
 #[test]
 fn luau_check_reports_type_error() {

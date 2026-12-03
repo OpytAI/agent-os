@@ -4,7 +4,7 @@
 //!
 //! Invocation:  projector --module <m> --lang <l> --contract <path.kdl> [--contract <path.kdl> ...]
 //!   module = constants | mc | env | ctl | wire | llb | syntax | sidecar | browser | runner | snapshot | shell | embedder
-//!   lang   = rust | zig | ts | elixir | luau | c | md | asyncapi | openapi  (which projection)
+//!   lang   = rust | zig | ts | elixir | luau | luau_types | c | md | asyncapi | openapi  (which projection)
 //!   Repeat `--contract` merges files in order: same grouping name folds children;
 //!   a child with a conflicting value is a hard error.
 //!
@@ -2599,8 +2599,13 @@ fn emit_table(
 /// canonical data shape used by the build solver and the future server solver.
 fn emit_codec_module(lang: &str, nodes: &[Node], contract: &str) -> String {
     let messages = collect_codec_messages(nodes);
+    let operations = collect_operations(nodes);
+    if lang == "luau_types" {
+        return emit_luau_types(contract, &messages, &operations);
+    }
     let mut o = banner(lang, contract);
-    let vocabulary = emit_vocabulary_constants(lang, nodes);
+    let mut vocabulary = emit_vocabulary_constants(lang, nodes);
+    vocabulary.push_str(&emit_operations(lang, contract, &operations));
     match lang {
         "rust" => {
             let messages = emit_rust_messages(&messages);
@@ -3938,6 +3943,297 @@ fn merge_same_name(dst: &mut Node, src: Node) -> Result<(), String> {
 }
 
 // ===========================================================================
+// Operations: what a sidecar kind can be asked to do
+// ===========================================================================
+
+/// One `operation` node. A kind's operations used to be bare names; every consumer
+/// then had to know on its own which of them read, which write, and what each one
+/// carries. The contract now says so once.
+struct Operation {
+    name: String,
+    /// How the operation behaves if it is interrupted or repeated.
+    class: String,
+    request: Option<String>,
+    response: Option<String>,
+    /// What a host can state about a request before it runs.
+    facts: Vec<String>,
+    errors: Vec<String>,
+}
+
+/// - `pure` reads only; repeating it changes nothing.
+/// - `idempotent` writes, and repeating it with the same key does nothing more.
+/// - `unsafe` writes, and repeating it acts again.
+/// - `wait` completes when something outside the kind does.
+const OPERATION_CLASSES: [&str; 4] = ["pure", "idempotent", "unsafe", "wait"];
+
+fn collect_operations(nodes: &[Node]) -> Vec<Operation> {
+    let messages: BTreeSet<&str> = nodes
+        .iter()
+        .filter(|node| node.name == "message")
+        .map(|node| node.arg_str(0))
+        .collect();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    nodes
+        .iter()
+        .filter(|node| node.name == "operation")
+        .map(|node| {
+            let name = node.arg_str(0);
+            assert!(!name.is_empty(), "operation needs a name");
+            assert!(
+                seen.insert(name.to_string()),
+                "operation `{name}` is declared twice"
+            );
+            let class = node.prop_str("class").unwrap_or("");
+            assert!(
+                OPERATION_CLASSES.contains(&class),
+                "operation `{name}` needs class=pure|idempotent|unsafe|wait"
+            );
+            let message = |key: &str| {
+                node.prop_str(key).map(|message| {
+                    assert!(
+                        messages.contains(message),
+                        "operation `{name}` names an undeclared {key} message `{message}`"
+                    );
+                    message.to_string()
+                })
+            };
+            let names = |child: &'static str| {
+                node.children_named(child)
+                    .map(|item| item.arg_str(0).to_string())
+                    .collect::<Vec<_>>()
+            };
+            Operation {
+                name: name.to_string(),
+                class: class.to_string(),
+                request: message("request"),
+                response: message("response"),
+                facts: names("fact"),
+                errors: names("error"),
+            }
+        })
+        .collect()
+}
+
+/// `browser.kdl` + `pages.goto` → `BROWSER_OP_PAGES_GOTO`.
+fn operation_constant(contract: &str, name: &str) -> String {
+    format!(
+        "{}_OP_{}",
+        screaming_snake(contract.trim_end_matches(".kdl")),
+        name.to_ascii_uppercase().replace(['.', '-'], "_")
+    )
+}
+
+fn quoted_list(items: &[String]) -> String {
+    items
+        .iter()
+        .map(|item| format!("\"{item}\""))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The operation names as constants plus one table of what each operation is.
+fn emit_operations(lang: &str, contract: &str, operations: &[Operation]) -> String {
+    if operations.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    match lang {
+        "rust" => {
+            for op in operations {
+                out.push_str(&format!(
+                    "pub const {}: &str = \"{}\";\n",
+                    operation_constant(contract, &op.name),
+                    op.name
+                ));
+            }
+            out.push_str(
+                "\n/// What a consumer must know about one operation.\n\
+                 pub struct Operation {\n    pub name: &'static str,\n    pub class: &'static str,\n    \
+                 pub request: Option<&'static str>,\n    pub response: Option<&'static str>,\n    \
+                 pub facts: &'static [&'static str],\n    pub errors: &'static [&'static str],\n}\n\n\
+                 pub const OPERATIONS: &[Operation] = &[\n",
+            );
+            let optional = |value: &Option<String>| match value {
+                Some(value) => format!("Some(\"{value}\")"),
+                None => "None".to_string(),
+            };
+            for op in operations {
+                out.push_str(&format!(
+                    "    Operation {{ name: {}, class: \"{}\", request: {}, response: {}, facts: &[{}], errors: &[{}] }},\n",
+                    operation_constant(contract, &op.name),
+                    op.class,
+                    optional(&op.request),
+                    optional(&op.response),
+                    quoted_list(&op.facts),
+                    quoted_list(&op.errors),
+                ));
+            }
+            out.push_str("];\n");
+        }
+        "zig" => {
+            for op in operations {
+                out.push_str(&format!(
+                    "pub const {}: []const u8 = \"{}\";\n",
+                    operation_constant(contract, &op.name),
+                    op.name
+                ));
+            }
+            out.push_str(
+                "\npub const Operation = struct {\n    name: []const u8,\n    class: []const u8,\n    \
+                 request: ?[]const u8,\n    response: ?[]const u8,\n    facts: []const []const u8,\n    \
+                 errors: []const []const u8,\n};\n\npub const OPERATIONS = [_]Operation{\n",
+            );
+            let optional = |value: &Option<String>| match value {
+                Some(value) => format!("\"{value}\""),
+                None => "null".to_string(),
+            };
+            for op in operations {
+                out.push_str(&format!(
+                    "    .{{ .name = {}, .class = \"{}\", .request = {}, .response = {}, .facts = &[_][]const u8{{{}}}, .errors = &[_][]const u8{{{}}} }},\n",
+                    operation_constant(contract, &op.name),
+                    op.class,
+                    optional(&op.request),
+                    optional(&op.response),
+                    quoted_list(&op.facts),
+                    quoted_list(&op.errors),
+                ));
+            }
+            out.push_str("};\n");
+        }
+        "ts" => {
+            for op in operations {
+                out.push_str(&format!(
+                    "export const {} = \"{}\" as const;\n",
+                    operation_constant(contract, &op.name),
+                    op.name
+                ));
+            }
+            out.push_str("\n/** What a consumer must know about each operation. */\nexport const OPERATIONS = [\n");
+            let optional = |value: &Option<String>| match value {
+                Some(value) => format!("\"{value}\""),
+                None => "null".to_string(),
+            };
+            for op in operations {
+                out.push_str(&format!(
+                    "  {{ name: \"{}\", class: \"{}\", request: {}, response: {}, facts: [{}], errors: [{}] }},\n",
+                    op.name,
+                    op.class,
+                    optional(&op.request),
+                    optional(&op.response),
+                    quoted_list(&op.facts),
+                    quoted_list(&op.errors),
+                ));
+            }
+            out.push_str(
+                "] as const;\nexport type OperationName = (typeof OPERATIONS)[number][\"name\"];\n",
+            );
+        }
+        "elixir" => {
+            for op in operations {
+                let fun = operation_constant(contract, &op.name).to_ascii_lowercase();
+                out.push_str(&format!(
+                    "  @{fun} \"{}\"\n  def {fun}, do: @{fun}\n",
+                    op.name
+                ));
+            }
+            out.push_str("\n  @doc \"What a consumer must know about each operation.\"\n  def operations do\n    [\n");
+            let optional = |value: &Option<String>| match value {
+                Some(value) => format!("\"{value}\""),
+                None => "nil".to_string(),
+            };
+            for op in operations {
+                out.push_str(&format!(
+                    "      %{{name: \"{}\", class: \"{}\", request: {}, response: {}, facts: [{}], errors: [{}]}},\n",
+                    op.name,
+                    op.class,
+                    optional(&op.request),
+                    optional(&op.response),
+                    quoted_list(&op.facts),
+                    quoted_list(&op.errors),
+                ));
+            }
+            out.push_str("    ]\n  end\n");
+        }
+        "luau" => {
+            for op in operations {
+                out.push_str(&format!(
+                    "M.{} = \"{}\"\n",
+                    operation_constant(contract, &op.name),
+                    op.name
+                ));
+            }
+            out.push_str("M.OPERATIONS = {\n");
+            for op in operations {
+                let mut fields = vec![format!("class = \"{}\"", op.class)];
+                if let Some(request) = &op.request {
+                    fields.push(format!("request = \"{request}\""));
+                }
+                if let Some(response) = &op.response {
+                    fields.push(format!("response = \"{response}\""));
+                }
+                fields.push(format!("facts = {{ {} }}", quoted_list(&op.facts)));
+                fields.push(format!("errors = {{ {} }}", quoted_list(&op.errors)));
+                out.push_str(&format!(
+                    "  [\"{}\"] = {{ {} }},\n",
+                    op.name,
+                    fields.join(", ")
+                ));
+            }
+            out.push_str("}\n");
+        }
+        _ => {}
+    }
+    out
+}
+
+fn luau_type(ty: &str) -> String {
+    if let Some(inner) = list_inner(ty) {
+        return format!("{{ {} }}", luau_type(inner));
+    }
+    match ty {
+        "u8" | "u16" | "u32" | "u64" | "i32" | "i64" => "number".to_string(),
+        "bool" => "boolean".to_string(),
+        "str" | "bytes" => "string".to_string(),
+        "strmap" => "{ [string]: string }".to_string(),
+        message => message.to_string(),
+    }
+}
+
+/// A Luau module of types only: one table type per message, and one function type
+/// per operation. The analyzer checks a program against it before the program runs.
+fn emit_luau_types(contract: &str, messages: &[Message], operations: &[Operation]) -> String {
+    let mut out = banner("luau", contract);
+    out.push_str("--!strict\n");
+    for message in messages {
+        out.push_str(&format!("\nexport type {} = {{\n", message.name));
+        for field in &message.fields {
+            let optional = if field.optional { "?" } else { "" };
+            out.push_str(&format!(
+                "  {}: {}{},\n",
+                field.name,
+                luau_type(&field.ty),
+                optional
+            ));
+        }
+        out.push_str("}\n");
+    }
+    if !operations.is_empty() {
+        out.push_str("\nexport type Operations = {\n");
+        for op in operations {
+            let request = op.request.clone().unwrap_or_default();
+            let response = op.response.clone().unwrap_or_else(|| "()".to_string());
+            out.push_str(&format!(
+                "  [\"{}\"]: ({request}) -> {response},\n",
+                op.name
+            ));
+        }
+        out.push_str("}\n");
+    }
+    out.push_str("\nreturn {}\n");
+    out
+}
+
+// ===========================================================================
 // main
 // ===========================================================================
 
@@ -3957,7 +4253,7 @@ fn main() -> ExitCode {
     }
     let (Some(lang), Some(module)) = (lang, module) else {
         eprintln!(
-            "usage: projector --module <constants|mc|env|ctl|wire|llb|syntax|sidecar|browser|runner|snapshot|shell|git|embedder> --lang <rust|zig|ts|elixir|luau|c|md|asyncapi|openapi> --contract <path.kdl> [--contract <path.kdl> ...]"
+            "usage: projector --module <constants|mc|env|ctl|wire|llb|syntax|sidecar|browser|runner|snapshot|shell|git|embedder> --lang <rust|zig|ts|elixir|luau|luau_types|c|md|asyncapi|openapi> --contract <path.kdl> [--contract <path.kdl> ...]"
         );
         return ExitCode::FAILURE;
     };

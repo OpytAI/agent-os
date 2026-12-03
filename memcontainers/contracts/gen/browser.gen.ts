@@ -1,7 +1,7 @@
 // @generated from contracts/browser.kdl by //contracts/codegen:projector — do not edit.
 export const PROTOCOL_VERSION = 1 as const;
 export const BROWSER_KIND = "browser" as const;
-export const BROWSER_CONTRACT_DIGEST = "sha256:467c154dc423f6db81ceabce046c3044e2ca7dd780b4fbb3eb3e26fa29f83fca" as const;
+export const BROWSER_CONTRACT_DIGEST = "sha256:c21a4762f1ee9be5ce163181e8e1553e7e297abf89d18b3432e7bd3c0ea03bcd" as const;
 export const BROWSER_RUNNER_PROFILE = "browser" as const;
 export const BROWSER_VERSION = 1 as const;
 export const BROWSER_DEFAULT_TIMEOUT_SECONDS = 300 as const;
@@ -23,6 +23,7 @@ export const BROWSER_WAIT_LOAD = 1 as const;
 export const BROWSER_WAIT_DOM_CONTENT_LOADED = 2 as const;
 export const BROWSER_WAIT_NETWORK_IDLE = 3 as const;
 export const BROWSER_WAIT_COMMIT = 4 as const;
+
 export const BROWSER_OP_PAGES_LIST = "pages.list" as const;
 export const BROWSER_OP_PAGES_GOTO = "pages.goto" as const;
 export const BROWSER_OP_PAGES_TITLE = "pages.title" as const;
@@ -35,6 +36,21 @@ export const BROWSER_OP_COMPUTER_TYPE = "computer.type" as const;
 export const BROWSER_OP_COMPUTER_KEY = "computer.key" as const;
 export const BROWSER_OP_COMPUTER_SCROLL = "computer.scroll" as const;
 
+/** What a consumer must know about each operation. */
+export const OPERATIONS = [
+  { name: "pages.list", class: "pure", request: null, response: "BrowserPages", facts: [], errors: [] },
+  { name: "pages.goto", class: "unsafe", request: "BrowserGotoRequest", response: "BrowserPage", facts: ["url"], errors: [] },
+  { name: "pages.title", class: "pure", request: "BrowserPageTarget", response: "BrowserString", facts: [], errors: [] },
+  { name: "pages.text", class: "pure", request: "BrowserLocatorRequest", response: "BrowserString", facts: [], errors: [] },
+  { name: "pages.click", class: "unsafe", request: "BrowserLocatorRequest", response: null, facts: ["page_url", "selector"], errors: [] },
+  { name: "pages.fill", class: "unsafe", request: "BrowserFillRequest", response: null, facts: ["page_url", "selector"], errors: [] },
+  { name: "computer.screenshot", class: "pure", request: "BrowserScreenshotRequest", response: "BrowserBytes", facts: [], errors: [] },
+  { name: "computer.click", class: "unsafe", request: "BrowserPointRequest", response: null, facts: ["page_url", "point"], errors: [] },
+  { name: "computer.type", class: "unsafe", request: "BrowserTypeRequest", response: null, facts: ["page_url"], errors: [] },
+  { name: "computer.key", class: "unsafe", request: "BrowserKeyRequest", response: null, facts: ["page_url", "key"], errors: [] },
+  { name: "computer.scroll", class: "unsafe", request: "BrowserScrollRequest", response: null, facts: ["page_url"], errors: [] },
+] as const;
+export type OperationName = (typeof OPERATIONS)[number]["name"];
 
 const CTL_TEXT_ENCODER = new TextEncoder();
 const CTL_TEXT_DECODER = new TextDecoder("utf-8", { fatal: true });
