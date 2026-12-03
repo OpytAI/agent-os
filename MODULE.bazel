@@ -34,4 +34,5 @@ register_toolchains(
     "@erlang_config//26_2:toolchain_major",
     "@erlang_config//26_2:toolchain_major_minor",
     "@elixir_config//1_16:toolchain",
+    "//platforms:erlang_test_toolchain",
 )

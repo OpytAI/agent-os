@@ -105,3 +105,18 @@ platform(
         "@elixir_config//:elixir_1_16",
     ],
 )
+
+# A test runs on the first execution platform that satisfies every constraint of
+# its target platform. The Elixir target platform carries version constraints
+# that no execution platform declares, so its tests would find nowhere to run.
+# They run on the machine that builds them: say so for that target platform only.
+toolchain(
+    name = "erlang_test_toolchain",
+    exec_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+    target_compatible_with = ["@erlang_config//:erlang_26_2"],
+    toolchain = "@bazel_tools//tools/test:empty_toolchain",
+    toolchain_type = "@bazel_tools//tools/test:default_test_toolchain_type",
+)
