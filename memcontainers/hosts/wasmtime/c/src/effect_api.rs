@@ -348,6 +348,7 @@ pub(super) static EFFECT_API: EffectApi = EffectApi {
     stats,
     transcript_next,
     transcript_ack,
+    transcript_replay,
 };
 
 unsafe extern "C" fn transcript_next(
@@ -397,5 +398,39 @@ unsafe extern "C" fn transcript_ack(
         ActiveRuntime::acquire(runtime)?
             .state
             .effect_transcript_ack(vm, sequence)
+    })
+}
+
+unsafe extern "C" fn transcript_replay(
+    runtime: u64,
+    vm: u64,
+    entry: Bytes,
+    out_operation: *mut u64,
+    error: *mut Error,
+) -> ResultCode {
+    guard_vm(error, runtime, vm, || {
+        if out_operation.is_null() || (out_operation as usize) % align_of::<u64>() != 0 {
+            return Err(contract::MC_HOST_INVALID_ARGUMENT);
+        }
+        let frame = unsafe {
+            bytes(
+                entry,
+                contract::EFFECT_TRANSCRIPT_ENTRY_MAX_FRAME_BYTES as u64,
+            )?
+        };
+        if ranges_overlap(
+            frame.as_ptr() as usize,
+            frame.len(),
+            out_operation as usize,
+            size_of::<u64>(),
+        ) {
+            return Err(contract::MC_HOST_INVALID_ARGUMENT);
+        }
+        unsafe { *out_operation = 0 };
+        let operation = ActiveRuntime::acquire(runtime)?
+            .state
+            .replay_apply(vm, frame)?;
+        unsafe { *out_operation = operation };
+        Ok(())
     })
 }

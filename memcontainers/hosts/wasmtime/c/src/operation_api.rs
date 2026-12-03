@@ -11,6 +11,7 @@ use embedder_rust::{
 };
 use host::ControlRetryAction;
 
+use super::resources::RuntimeState;
 use super::vm_api::{bytes, copy_output, output_size};
 use super::*;
 
@@ -89,6 +90,113 @@ fn filesystem_action(kind: u32, payload: &[u8]) -> Result<ControlRetryAction, Re
     Ok(action)
 }
 
+/// Start the operation an encoded request describes. A deterministic VM
+/// records the request, so a replay starts the same operation at the same tick.
+pub(super) fn start_frame(state: &RuntimeState, vm: u64, frame: &[u8]) -> Result<u64, ResultCode> {
+    state.vm(vm)?.can_record(frame.len())?;
+    let envelope =
+        OperationRequest::decode(frame).map_err(|_| contract::MC_HOST_INVALID_ARGUMENT)?;
+    if envelope.kind != contract::MC_HOST_OP_CATALOG_INJECT
+        && frame.len() > MAX_ORDINARY_REQUEST_BYTES
+    {
+        return Err(contract::MC_HOST_RESOURCE_LIMIT);
+    }
+    let operation = match envelope.kind {
+        contract::MC_HOST_OP_CATALOG_INJECT => {
+            let request = CatalogApplyRequest::decode(&envelope.payload)
+                .map_err(|_| contract::MC_HOST_INVALID_ARGUMENT)?;
+            let records = request
+                .records
+                .into_iter()
+                .map(|record| (record.sha, record.bytes))
+                .collect();
+            let update = host::prepare_native_catalog_update(
+                &request.index_json,
+                &request.base_digest,
+                records,
+            )
+            .map_err(|_| contract::MC_HOST_INVALID_ARGUMENT)?;
+            state.start_catalog(vm, update)?
+        }
+        contract::MC_HOST_OP_MOUNT | contract::MC_HOST_OP_UNMOUNT => {
+            let request = MountRequest::decode(&envelope.payload)
+                .map_err(|_| contract::MC_HOST_INVALID_ARGUMENT)?;
+            if envelope.kind == contract::MC_HOST_OP_UNMOUNT && request.read_only {
+                return Err(contract::MC_HOST_INVALID_ARGUMENT);
+            }
+            state.start_mount(
+                vm,
+                &request.path,
+                if envelope.kind == contract::MC_HOST_OP_MOUNT {
+                    Some(request.read_only)
+                } else {
+                    None
+                },
+            )?
+        }
+        contract::MC_HOST_OP_COMMIT_LAYER => {
+            if !envelope.payload.is_empty() {
+                return Err(contract::MC_HOST_INVALID_ARGUMENT);
+            }
+            state.start_commit(vm)?
+        }
+        contract::MC_HOST_OP_SERVICE_CALL => {
+            let request = SvcRequest::decode(&envelope.payload)
+                .map_err(|_| contract::MC_HOST_INVALID_ARGUMENT)?;
+            if request.service.is_empty() || request.service.contains('\0') {
+                return Err(contract::MC_HOST_INVALID_ARGUMENT);
+            }
+            state.start_service(vm, envelope.kind, request)?
+        }
+        contract::MC_HOST_OP_AUTOCOMPLETE => {
+            let request = AutocompleteRequest::decode(&envelope.payload)
+                .map_err(|_| contract::MC_HOST_INVALID_ARGUMENT)?;
+            if envelope.payload.len() > AUTOCOMPLETE_MAX_FRAME_BYTES as usize
+                || request.cursor as usize > request.source.len()
+                || request.limit > AUTOCOMPLETE_MAX_ITEMS as u32
+                || request
+                    .cwd
+                    .as_ref()
+                    .is_some_and(|value| value.contains('\0'))
+                || request
+                    .env
+                    .iter()
+                    .any(|(key, value)| key.contains('\0') || value.contains('\0'))
+            {
+                return Err(contract::MC_HOST_INVALID_ARGUMENT);
+            }
+            state.start_retry(
+                vm,
+                envelope.kind,
+                ControlRetryAction::Autocomplete(envelope.payload),
+            )?
+        }
+        contract::MC_HOST_OP_EXEC_SHELL | contract::MC_HOST_OP_EXEC_DIRECT => {
+            let request = ExecRequest::decode(&envelope.payload)
+                .map_err(|_| contract::MC_HOST_INVALID_ARGUMENT)?;
+            if !valid_exec_request(envelope.kind, &request) {
+                return Err(contract::MC_HOST_INVALID_ARGUMENT);
+            }
+            state.start_exec(vm, envelope.kind, request)?
+        }
+        contract::MC_HOST_OP_FS_READ
+        | contract::MC_HOST_OP_FS_WRITE
+        | contract::MC_HOST_OP_FS_READDIR
+        | contract::MC_HOST_OP_FS_STAT
+        | contract::MC_HOST_OP_FS_READLINK
+        | contract::MC_HOST_OP_FS_MKDIR
+        | contract::MC_HOST_OP_FS_UNLINK
+        | contract::MC_HOST_OP_FS_CHMOD
+        | contract::MC_HOST_OP_FS_SYMLINK => {
+            let action = filesystem_action(envelope.kind, &envelope.payload)?;
+            state.start_retry(vm, envelope.kind, action)?
+        }
+        _ => return Err(contract::MC_HOST_UNSUPPORTED),
+    };
+    state.record_operation_start(vm, operation, frame)?;
+    Ok(operation)
+}
+
 pub unsafe extern "C" fn start(
     runtime: u64,
     vm: u64,
@@ -112,113 +220,7 @@ pub unsafe extern "C" fn start(
         ) {
             return Err(contract::MC_HOST_INVALID_ARGUMENT);
         }
-        let envelope =
-            OperationRequest::decode(frame).map_err(|_| contract::MC_HOST_INVALID_ARGUMENT)?;
-        if envelope.kind != contract::MC_HOST_OP_CATALOG_INJECT
-            && frame.len() > MAX_ORDINARY_REQUEST_BYTES
-        {
-            return Err(contract::MC_HOST_RESOURCE_LIMIT);
-        }
-        let operation = match envelope.kind {
-            contract::MC_HOST_OP_CATALOG_INJECT => {
-                let request = CatalogApplyRequest::decode(&envelope.payload)
-                    .map_err(|_| contract::MC_HOST_INVALID_ARGUMENT)?;
-                let records = request
-                    .records
-                    .into_iter()
-                    .map(|record| (record.sha, record.bytes))
-                    .collect();
-                let update = host::prepare_native_catalog_update(
-                    &request.index_json,
-                    &request.base_digest,
-                    records,
-                )
-                .map_err(|_| contract::MC_HOST_INVALID_ARGUMENT)?;
-                ActiveRuntime::acquire(runtime)?
-                    .state
-                    .start_catalog(vm, update)?
-            }
-            contract::MC_HOST_OP_MOUNT | contract::MC_HOST_OP_UNMOUNT => {
-                let request = MountRequest::decode(&envelope.payload)
-                    .map_err(|_| contract::MC_HOST_INVALID_ARGUMENT)?;
-                if envelope.kind == contract::MC_HOST_OP_UNMOUNT && request.read_only {
-                    return Err(contract::MC_HOST_INVALID_ARGUMENT);
-                }
-                ActiveRuntime::acquire(runtime)?.state.start_mount(
-                    vm,
-                    &request.path,
-                    if envelope.kind == contract::MC_HOST_OP_MOUNT {
-                        Some(request.read_only)
-                    } else {
-                        None
-                    },
-                )?
-            }
-            contract::MC_HOST_OP_COMMIT_LAYER => {
-                if !envelope.payload.is_empty() {
-                    return Err(contract::MC_HOST_INVALID_ARGUMENT);
-                }
-                ActiveRuntime::acquire(runtime)?.state.start_commit(vm)?
-            }
-            contract::MC_HOST_OP_SERVICE_CALL => {
-                let request = SvcRequest::decode(&envelope.payload)
-                    .map_err(|_| contract::MC_HOST_INVALID_ARGUMENT)?;
-                if request.service.is_empty() || request.service.contains('\0') {
-                    return Err(contract::MC_HOST_INVALID_ARGUMENT);
-                }
-                ActiveRuntime::acquire(runtime)?
-                    .state
-                    .start_service(vm, envelope.kind, request)?
-            }
-            contract::MC_HOST_OP_AUTOCOMPLETE => {
-                let request = AutocompleteRequest::decode(&envelope.payload)
-                    .map_err(|_| contract::MC_HOST_INVALID_ARGUMENT)?;
-                if envelope.payload.len() > AUTOCOMPLETE_MAX_FRAME_BYTES as usize
-                    || request.cursor as usize > request.source.len()
-                    || request.limit > AUTOCOMPLETE_MAX_ITEMS as u32
-                    || request
-                        .cwd
-                        .as_ref()
-                        .is_some_and(|value| value.contains('\0'))
-                    || request
-                        .env
-                        .iter()
-                        .any(|(key, value)| key.contains('\0') || value.contains('\0'))
-                {
-                    return Err(contract::MC_HOST_INVALID_ARGUMENT);
-                }
-                ActiveRuntime::acquire(runtime)?.state.start_retry(
-                    vm,
-                    envelope.kind,
-                    ControlRetryAction::Autocomplete(envelope.payload),
-                )?
-            }
-            contract::MC_HOST_OP_EXEC_SHELL | contract::MC_HOST_OP_EXEC_DIRECT => {
-                let request = ExecRequest::decode(&envelope.payload)
-                    .map_err(|_| contract::MC_HOST_INVALID_ARGUMENT)?;
-                if !valid_exec_request(envelope.kind, &request) {
-                    return Err(contract::MC_HOST_INVALID_ARGUMENT);
-                }
-                ActiveRuntime::acquire(runtime)?
-                    .state
-                    .start_exec(vm, envelope.kind, request)?
-            }
-            contract::MC_HOST_OP_FS_READ
-            | contract::MC_HOST_OP_FS_WRITE
-            | contract::MC_HOST_OP_FS_READDIR
-            | contract::MC_HOST_OP_FS_STAT
-            | contract::MC_HOST_OP_FS_READLINK
-            | contract::MC_HOST_OP_FS_MKDIR
-            | contract::MC_HOST_OP_FS_UNLINK
-            | contract::MC_HOST_OP_FS_CHMOD
-            | contract::MC_HOST_OP_FS_SYMLINK => {
-                let action = filesystem_action(envelope.kind, &envelope.payload)?;
-                ActiveRuntime::acquire(runtime)?
-                    .state
-                    .start_retry(vm, envelope.kind, action)?
-            }
-            _ => return Err(contract::MC_HOST_UNSUPPORTED),
-        };
+        let operation = start_frame(&ActiveRuntime::acquire(runtime)?.state, vm, frame)?;
         unsafe { *out_operation = operation };
         Ok(())
     })

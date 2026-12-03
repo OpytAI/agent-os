@@ -198,6 +198,10 @@ typedef struct mc_host_vm_status_v1 {
      * never sees its monotonic clock step back. Record it before a snapshot and
      * supply at least that value on restore. */
     int64_t monotonic_ms;
+    /* Ticks this VM has run since it was created or restored, or since its
+     * last snapshot. Every transcript entry carries the count at which it took
+     * effect. */
+    uint64_t ticks;
 } mc_host_vm_status_v1;
 
 typedef struct mc_host_drive_result_v1 {
@@ -420,14 +424,37 @@ typedef struct mc_host_effect_api_v1 {
     mc_host_result_t(MC_HOST_CALL *cancel)(mc_host_runtime_t, mc_host_handle_t, mc_host_error_v1 *);
     mc_host_result_t(MC_HOST_CALL *stats)(mc_host_runtime_t, mc_host_handle_t,
                                           mc_host_effect_stats_v1 *, mc_host_error_v1 *);
-    /* Deterministic VMs retain ordered external inputs until acknowledged.
-     * The byte limit is max_effect_bytes + max_effect_response_bytes. A full
-     * transcript refuses further effects until the caller drains it. Records
-     * can contain application data. BUFFER_TOO_SMALL does not consume a record. */
+    /* A DETERMINISTIC VM records every input in the order it took effect:
+     * effect requests as the application takes them, responses, acknowledgements
+     * and releases, WebSocket input, ambient inputs set at a drive, terminal
+     * input, operation starts and cancels, and a marker at each snapshot. An
+     * entry is recorded when the call it describes succeeds; a call that would
+     * overflow the log is refused first. The byte limit is max_effect_bytes +
+     * max_effect_response_bytes. Records can contain application data.
+     * BUFFER_TOO_SMALL does not consume a record.
+     *
+     * Such a VM takes effect responses and WebSocket input only between
+     * drives (BUSY otherwise), so every input has one tick position. A snapshot
+     * returns the tick count and the guest-visible handle numbering to their
+     * starting values: a VM that continues and a VM restored from that snapshot
+     * then number everything alike. */
     mc_host_result_t(MC_HOST_CALL *transcript_next)(mc_host_runtime_t, mc_host_handle_t,
                                                     mc_host_buffer_v1 *, mc_host_error_v1 *);
     mc_host_result_t(MC_HOST_CALL *transcript_ack)(mc_host_runtime_t, mc_host_handle_t, uint64_t,
                                                    mc_host_error_v1 *);
+    /* Apply one recorded entry to a DETERMINISTIC VM restored from the snapshot
+     * the recording started at, with the ambient inputs that restore was given.
+     * The VM is driven to the entry's tick and the entry takes effect there; a
+     * request entry must match a request the guest has issued. Feed entries in
+     * sequence order. An OPERATION_START entry returns the new operation in
+     * out_operation, which is zero otherwise. REPLAY_DIVERGED means the guest
+     * did not repeat the recording. WOULD_BLOCK means the VM cannot tick until
+     * the caller drains its output; nothing was applied, so call again with the
+     * same entry. Do not take effects from this VM while replaying it. Changes
+     * to attachments are not recorded; repeat them at the tick they were made. */
+    mc_host_result_t(MC_HOST_CALL *transcript_replay)(mc_host_runtime_t, mc_host_handle_t,
+                                                      mc_host_bytes_v1, mc_host_handle_t *,
+                                                      mc_host_error_v1 *);
 } mc_host_effect_api_v1;
 
 #define MC_HOST_INIT(type_) {{(uint32_t)sizeof(type_), 1u, 0u}}

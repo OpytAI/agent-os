@@ -97,6 +97,11 @@ struct Inner {
     approvals: HashMap<i32, mpsc::Sender<ToolApprovalDecision>>,
     refused: [u64; 5],
     transcript: Option<Transcript>,
+    // Ticks since the VM was created or restored, or since its last snapshot.
+    ticks: u64,
+    // True while a drive is ticking the VM.
+    driving: bool,
+    next_operation: u64,
 }
 
 struct Transcript {
@@ -124,6 +129,7 @@ impl Inner {
         }
         let frame = EffectTranscriptEntry {
             sequence: transcript.next_sequence as i64,
+            tick: self.ticks as i64,
             direction,
             kind,
             event_id: event_id as i64,
@@ -147,6 +153,15 @@ impl Inner {
             .push_back((transcript.next_sequence, frame));
         transcript.retained_bytes = total;
         transcript.next_sequence += 1;
+        Ok(())
+    }
+
+    /// A deterministic VM takes inputs only between drives, so that each one
+    /// has a single tick position.
+    fn settled(&self) -> Result<(), u32> {
+        if self.transcript.is_some() && self.driving {
+            return Err(contract::MC_HOST_BUSY);
+        }
         Ok(())
     }
 }
@@ -384,6 +399,9 @@ impl Relay {
                 response_bytes: 0,
                 approvals: HashMap::new(),
                 refused: [0; 5],
+                ticks: 0,
+                driving: false,
+                next_operation: 1,
                 transcript: deterministic.then(|| Transcript {
                     records: VecDeque::new(),
                     retained_bytes: 0,
@@ -424,6 +442,215 @@ impl Relay {
             .ok_or(contract::MC_HOST_INTERNAL)?;
         transcript.retained_bytes -= frame.len();
         Ok(())
+    }
+
+    pub fn deterministic(&self) -> bool {
+        self.inner
+            .lock()
+            .is_ok_and(|inner| inner.transcript.is_some())
+    }
+
+    pub fn ticks(&self) -> u64 {
+        self.inner.lock().map_or(0, |inner| inner.ticks)
+    }
+
+    pub fn tick(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.ticks = inner.ticks.saturating_add(1);
+        }
+    }
+
+    pub fn set_driving(&self, driving: bool) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.driving = driving;
+    }
+
+    /// Refuse, before an input is applied, an entry the log has no room for.
+    pub fn can_record(&self, bytes: usize) -> Result<(), u32> {
+        let inner = self.inner.lock().map_err(|_| contract::MC_HOST_INTERNAL)?;
+        let Some(transcript) = &inner.transcript else {
+            return Ok(());
+        };
+        let frame = bytes
+            .checked_add(128)
+            .ok_or(contract::MC_HOST_RESOURCE_LIMIT)?;
+        if frame > contract::EFFECT_TRANSCRIPT_ENTRY_MAX_FRAME_BYTES
+            || transcript
+                .retained_bytes
+                .checked_add(frame)
+                .is_none_or(|total| total > transcript.max_bytes)
+        {
+            return Err(contract::MC_HOST_RESOURCE_LIMIT);
+        }
+        Ok(())
+    }
+
+    /// Record an input that is not an effect. A VM that reads the machine
+    /// clock records nothing.
+    pub fn record(
+        &self,
+        direction: u32,
+        kind: u32,
+        id: u64,
+        head: &[u8],
+        body: &[u8],
+    ) -> Result<(), u32> {
+        self.inner
+            .lock()
+            .map_err(|_| contract::MC_HOST_INTERNAL)?
+            .record_transcript(direction, kind, id, false, head, body)
+    }
+
+    /// The next operation's place in this VM's order.
+    pub fn next_operation(&self) -> Result<u64, u32> {
+        let mut inner = self.inner.lock().map_err(|_| contract::MC_HOST_INTERNAL)?;
+        let ordinal = inner.next_operation;
+        inner.next_operation = ordinal
+            .checked_add(1)
+            .ok_or(contract::MC_HOST_RESOURCE_LIMIT)?;
+        Ok(ordinal)
+    }
+
+    /// Mark a snapshot and return to the numbering a restored VM starts with.
+    /// A snapshot is taken with no effect in flight, so no live bridge handle
+    /// is renumbered.
+    pub fn mark_snapshot(&self, content_digest: &[u8]) -> Result<(), u32> {
+        let mut inner = self.inner.lock().map_err(|_| contract::MC_HOST_INTERNAL)?;
+        if inner.transcript.is_none() {
+            return Ok(());
+        }
+        inner.record_transcript(
+            contract::MC_HOST_TRANSCRIPT_SNAPSHOT,
+            0,
+            0,
+            false,
+            content_digest,
+            &[],
+        )?;
+        inner.ticks = 0;
+        inner.next_operation = 1;
+        if inner.slots.is_empty() && inner.sockets.is_empty() {
+            inner.next_bridge_handle = 1;
+        }
+        Ok(())
+    }
+
+    fn bound_event(&self, handle: u64) -> Result<u64, u32> {
+        let inner = self.inner.lock().map_err(|_| contract::MC_HOST_INTERNAL)?;
+        inner
+            .events
+            .iter()
+            .find_map(|(id, event)| (event.native_handle == Some(handle)).then_some(*id))
+            .ok_or(contract::MC_HOST_REPLAY_DIVERGED)
+    }
+
+    fn bound_socket(&self, handle: u64) -> Result<i32, u32> {
+        let inner = self.inner.lock().map_err(|_| contract::MC_HOST_INTERNAL)?;
+        inner
+            .sockets
+            .iter()
+            .find_map(|(socket, state)| (state.native_handle == Some(handle)).then_some(*socket))
+            .ok_or(contract::MC_HOST_REPLAY_DIVERGED)
+    }
+
+    /// Take the request a recording took. The guest must have issued one of
+    /// the same kind and bytes; it is bound to the recorded identity, so the
+    /// entries that follow find it.
+    pub fn replay_request(
+        &self,
+        kind: u32,
+        recorded: u64,
+        head: &[u8],
+        payload: &[u8],
+    ) -> Result<(), u32> {
+        let (id, socket_handle) = {
+            let mut inner = self.inner.lock().map_err(|_| contract::MC_HOST_INTERNAL)?;
+            let index = inner
+                .queue
+                .iter()
+                .position(|id| {
+                    inner.events.get(id).is_some_and(|event| {
+                        event.phase == EventPhase::Queued
+                            && event.kind == kind
+                            && event.payload == payload
+                    })
+                })
+                .ok_or(contract::MC_HOST_REPLAY_DIVERGED)?;
+            let id = inner
+                .queue
+                .remove(index)
+                .ok_or(contract::MC_HOST_INTERNAL)?;
+            let event = inner
+                .events
+                .get_mut(&id)
+                .ok_or(contract::MC_HOST_INTERNAL)?;
+            event.phase = EventPhase::Leased;
+            let socket_handle = if kind == contract::MC_HOST_EVENT_WS_CONNECT {
+                let bytes: [u8; 8] = head
+                    .try_into()
+                    .map_err(|_| contract::MC_HOST_INVALID_ARGUMENT)?;
+                Some(u64::from_le_bytes(bytes))
+            } else {
+                event
+                    .socket
+                    .and_then(|socket| inner.sockets.get(&socket))
+                    .and_then(|state| state.native_handle)
+            };
+            (id, socket_handle)
+        };
+        if let Err(error) = self.bind_handle(id, recorded, socket_handle) {
+            self.unlease(id);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn replay_response(
+        &self,
+        kind: u32,
+        recorded: u64,
+        failed: bool,
+        head: &[u8],
+        body: &[u8],
+    ) -> Result<(), u32> {
+        let id = self.bound_event(recorded)?;
+        self.respond(
+            id,
+            recorded,
+            kind,
+            EffectBody {
+                failed,
+                head: head.to_vec(),
+                body: body.to_vec(),
+            },
+        )
+    }
+
+    pub fn replay_ack(&self, kind: u32, recorded: u64) -> Result<(), u32> {
+        let id = self.bound_event(recorded)?;
+        if kind == contract::MC_HOST_EVENT_WS_CLOSE {
+            self.ack_socket_close(id, recorded).map(|_| ())
+        } else {
+            self.ack_cancelled(id, recorded).map(|_| ())
+        }
+    }
+
+    pub fn replay_release(&self, recorded: u64) -> Result<(), u32> {
+        let id = self.bound_event(recorded)?;
+        self.release(id, recorded)
+    }
+
+    pub fn replay_socket_push(&self, recorded: u64, data: &[u8]) -> Result<(), u32> {
+        let socket = self.bound_socket(recorded)?;
+        self.socket_push(socket, data)
+    }
+
+    pub fn replay_socket_close(&self, recorded: u64) -> Result<(), u32> {
+        let socket = self.bound_socket(recorded)?;
+        self.socket_close(socket)
     }
 
     pub fn persist_enabled(&self) -> bool {
@@ -539,6 +766,7 @@ impl Relay {
             return Err(contract::MC_HOST_RESOURCE_LIMIT);
         }
         let mut inner = self.inner.lock().map_err(|_| contract::MC_HOST_INTERNAL)?;
+        inner.settled()?;
         let state = inner
             .sockets
             .get(&socket)
@@ -581,6 +809,7 @@ impl Relay {
 
     pub fn socket_close(&self, socket: i32) -> Result<(), u32> {
         let mut inner = self.inner.lock().map_err(|_| contract::MC_HOST_INTERNAL)?;
+        inner.settled()?;
         let state = inner
             .sockets
             .get(&socket)
@@ -666,12 +895,15 @@ impl Relay {
                 .ok_or(contract::MC_HOST_INTERNAL)?
                 .payload
                 .clone();
+            let socket_identity = socket_handle
+                .filter(|_| kind == contract::MC_HOST_EVENT_WS_CONNECT)
+                .map(u64::to_le_bytes);
             inner.record_transcript(
                 contract::MC_HOST_TRANSCRIPT_REQUEST,
                 kind,
                 handle,
                 false,
-                &[],
+                socket_identity.as_ref().map_or(&[][..], |bytes| &bytes[..]),
                 &payload,
             )?;
         }
@@ -704,6 +936,19 @@ impl Relay {
         if event.native_handle != Some(handle) || event.phase != EventPhase::Leased {
             return Err(contract::MC_HOST_INVALID_STATE);
         }
+        let kind = event.kind;
+        inner.record_transcript(
+            contract::MC_HOST_TRANSCRIPT_RELEASE,
+            kind,
+            handle,
+            false,
+            &[],
+            &[],
+        )?;
+        let event = inner
+            .events
+            .get_mut(&id)
+            .ok_or(contract::MC_HOST_INTERNAL)?;
         event.native_handle = None;
         event.phase = EventPhase::Queued;
         inner.requeue(id);
@@ -737,6 +982,15 @@ impl Relay {
             return Err(contract::MC_HOST_INVALID_STATE);
         }
         let original_handle = event.original_handle.ok_or(contract::MC_HOST_INTERNAL)?;
+        let kind = event.kind;
+        inner.record_transcript(
+            contract::MC_HOST_TRANSCRIPT_ACK,
+            kind,
+            handle,
+            false,
+            &[],
+            &[],
+        )?;
         let notice = inner.events.remove(&id).ok_or(contract::MC_HOST_INTERNAL)?;
         inner.queued_bytes -= notice.payload.len();
         let original_id = inner
@@ -765,6 +1019,14 @@ impl Relay {
             return Err(contract::MC_HOST_INVALID_STATE);
         }
         let socket = event.socket.ok_or(contract::MC_HOST_INTERNAL)?;
+        inner.record_transcript(
+            contract::MC_HOST_TRANSCRIPT_ACK,
+            contract::MC_HOST_EVENT_WS_CLOSE,
+            handle,
+            false,
+            &[],
+            &[],
+        )?;
         let event = inner.events.remove(&id).ok_or(contract::MC_HOST_INTERNAL)?;
         inner.queued_bytes -= event.payload.len();
         inner.sockets.remove(&socket);
@@ -787,6 +1049,7 @@ impl Relay {
             .checked_add(response.body.len())
             .ok_or(contract::MC_HOST_RESOURCE_LIMIT)?;
         let mut inner = self.inner.lock().map_err(|_| contract::MC_HOST_INTERNAL)?;
+        inner.settled()?;
         if response_len > inner.limits.max_single_response_bytes {
             return Err(contract::MC_HOST_RESOURCE_LIMIT);
         }
@@ -1007,6 +1270,7 @@ impl Relay {
 
     pub fn response_finish(&self, id: u64, handle: u64) -> Result<(), u32> {
         let mut inner = self.inner.lock().map_err(|_| contract::MC_HOST_INTERNAL)?;
+        inner.settled()?;
         let event = inner
             .events
             .get(&id)

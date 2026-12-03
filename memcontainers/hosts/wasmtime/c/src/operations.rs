@@ -1,5 +1,6 @@
 //! Operation-owned terminal results. Polling reads kernel jobs but never ticks.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ctl_rust::{ExecOutcome, SvcResponse};
@@ -13,6 +14,9 @@ fn result_overhead() -> usize {
 pub struct OperationRecord {
     pub vm: u64,
     pub kind: u32,
+    // Position among the operations a deterministic VM has started since its
+    // last snapshot; zero until recorded. A replay finds the operation by it.
+    ordinal: AtomicU64,
     max_result_bytes: usize,
     state: Mutex<OperationState>,
 }
@@ -48,6 +52,7 @@ impl OperationRecord {
         Self {
             vm,
             kind,
+            ordinal: AtomicU64::new(0),
             max_result_bytes,
             state: Mutex::new(OperationState::New),
         }
@@ -62,6 +67,7 @@ impl OperationRecord {
         Self {
             vm,
             kind,
+            ordinal: AtomicU64::new(0),
             max_result_bytes,
             state: Mutex::new(OperationState::NewRetry(action)),
         }
@@ -89,6 +95,7 @@ impl OperationRecord {
         Self {
             vm,
             kind: contract::MC_HOST_OP_CATALOG_INJECT,
+            ordinal: AtomicU64::new(0),
             max_result_bytes,
             state: Mutex::new(OperationState::CatalogStage(CatalogStage {
                 actions,
@@ -96,6 +103,14 @@ impl OperationRecord {
                 service_request: update.service_request,
             })),
         }
+    }
+
+    pub fn ordinal(&self) -> u64 {
+        self.ordinal.load(Ordering::Acquire)
+    }
+
+    pub fn set_ordinal(&self, ordinal: u64) {
+        self.ordinal.store(ordinal, Ordering::Release);
     }
 
     pub fn set_exec_job(&self, job: i32) -> Result<(), u32> {

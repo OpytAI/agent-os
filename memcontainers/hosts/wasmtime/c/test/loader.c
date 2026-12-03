@@ -42,7 +42,8 @@ int main(int argc, char **argv) {
                         MC_HOST_FEATURE_ATTACHMENT_PLAN | MC_HOST_FEATURE_HOST_CALL_EFFECT |
                         MC_HOST_FEATURE_MOUNT_OPERATION | MC_HOST_FEATURE_PERSIST_EFFECT |
                         MC_HOST_FEATURE_HTTP_EFFECT | MC_HOST_FEATURE_WS_EFFECT |
-                        MC_HOST_FEATURE_NATIVE_CONNECTION | MC_HOST_FEATURE_LIVE_ATTACHMENT;
+                        MC_HOST_FEATURE_NATIVE_CONNECTION | MC_HOST_FEATURE_LIVE_ATTACHMENT |
+                        MC_HOST_FEATURE_REPLAY;
     need(api.header.size == sizeof(api) && api.feature_bits == features, "staged feature set");
 
     mc_host_library_info_v1 info = MC_HOST_INIT(mc_host_library_info_v1);

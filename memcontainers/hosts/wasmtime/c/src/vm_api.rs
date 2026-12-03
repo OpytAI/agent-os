@@ -427,6 +427,7 @@ fn status_value(report: VmReport, size: usize) -> VmStatus {
         workers: report.workers,
         active_effects: report.active_effects,
         monotonic_ms: report.monotonic_ms,
+        ticks: report.ticks,
     }
 }
 

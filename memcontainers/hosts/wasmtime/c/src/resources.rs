@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, Weak};
 
 use embedder_rust::{
     self as contract, ConnectionAttachment, ConnectionIdentity, ConnectionOrigin,
-    ConnectionPolicyAttachment, EffectEvent, HostCallAttachment, LiveAttachmentManifest,
-    SnapshotAttachmentManifest,
+    ConnectionPolicyAttachment, EffectEvent, EffectTranscriptEntry, HostCallAttachment,
+    LiveAttachmentManifest, SnapshotAttachmentManifest,
 };
 use host::output_queue::{OutputQueue, OutputRecord, OutputStats, QueueSink, LOG, STDERR, STDOUT};
 use host::{
@@ -489,6 +489,7 @@ pub struct VmReport {
     pub effect_ready: bool,
     pub active_effects: u32,
     pub monotonic_ms: i64,
+    pub ticks: u64,
 }
 
 pub struct VmConfig {
@@ -504,6 +505,73 @@ pub struct VmConfig {
 impl VmRecord {
     fn monotonic_ms(&self) -> i64 {
         self.ambient.as_ref().map_or(0, Ambient::monotonic_ms)
+    }
+
+    fn ticks(&self) -> u64 {
+        self.relay.as_ref().map_or(0, |relay| relay.ticks())
+    }
+
+    /// Refuse, before an input is applied, one the transcript has no room for.
+    pub fn can_record(&self, bytes: usize) -> Result<(), u32> {
+        match &self.relay {
+            Some(relay) => relay.can_record(bytes),
+            None => Ok(()),
+        }
+    }
+
+    fn record(
+        &self,
+        direction: u32,
+        kind: u32,
+        id: u64,
+        head: &[u8],
+        body: &[u8],
+    ) -> Result<(), u32> {
+        match &self.relay {
+            Some(relay) => relay.record(direction, kind, id, head, body),
+            None => Ok(()),
+        }
+    }
+
+    /// Replace a deterministic VM's ambient inputs and record the new set.
+    fn set_ambient(&self, inputs: AmbientInputs) -> Result<(), u32> {
+        let current = self
+            .ambient
+            .as_ref()
+            .ok_or(contract::MC_HOST_INVALID_ARGUMENT)?;
+        self.can_record(24)?;
+        current
+            .set(inputs)
+            .map_err(|()| contract::MC_HOST_INVALID_ARGUMENT)?;
+        let mut head = [0u8; 24];
+        head[..8].copy_from_slice(&inputs.wall_ms.to_le_bytes());
+        head[8..16].copy_from_slice(&inputs.monotonic_ms.to_le_bytes());
+        head[16..].copy_from_slice(&inputs.entropy_seed.to_le_bytes());
+        self.record(contract::MC_HOST_TRANSCRIPT_AMBIENT, 0, 0, &head, &[])
+    }
+
+    /// Cancel an operation and record that it was cancelled.
+    fn cancel_operation(&self, record: &OperationRecord) -> Result<(), u32> {
+        let mut host = self.host.try_lock().map_err(|_| contract::MC_HOST_BUSY)?;
+        match host.as_mut() {
+            Some(host) => {
+                let ordinal = record.ordinal();
+                if ordinal != 0 && record.pending()? {
+                    self.can_record(0)?;
+                    record.cancel(host)?;
+                    self.record(
+                        contract::MC_HOST_TRANSCRIPT_OPERATION_CANCEL,
+                        record.kind,
+                        ordinal,
+                        &[],
+                        &[],
+                    )
+                } else {
+                    record.cancel(host)
+                }
+            }
+            None => record.cancel_after_store_drop(),
+        }
     }
 
     pub fn snapshot_readiness(&self) -> Result<VmSnapshotReadiness, u32> {
@@ -657,6 +725,7 @@ impl VmRecord {
             effect_ready: self.relay.as_ref().is_some_and(|relay| relay.ready()),
             active_effects: self.active_effects(),
             monotonic_ms: self.monotonic_ms(),
+            ticks: self.ticks(),
         })
     }
 
@@ -684,6 +753,7 @@ impl VmRecord {
                 effect_ready: self.relay.as_ref().is_some_and(|relay| relay.ready()),
                 active_effects: self.active_effects(),
                 monotonic_ms: self.monotonic_ms(),
+                ticks: self.ticks(),
             });
         }
         let mut host = self.host.try_lock().map_err(|_| contract::MC_HOST_BUSY)?;
@@ -697,6 +767,7 @@ impl VmRecord {
                     effect_ready: self.relay.as_ref().is_some_and(|relay| relay.ready()),
                     active_effects: self.active_effects(),
                     monotonic_ms: self.monotonic_ms(),
+                    ticks: self.ticks(),
                     observed: *self
                         .observed
                         .lock()
@@ -731,8 +802,16 @@ impl VmRecord {
         if host.exit_code().is_some() {
             return Err(contract::MC_HOST_INVALID_STATE);
         }
+        self.can_record(bytes.len())?;
         host.send_input(bytes)
-            .map_err(|_| contract::MC_HOST_KERNEL_ERROR)
+            .map_err(|_| contract::MC_HOST_KERNEL_ERROR)?;
+        self.record(
+            contract::MC_HOST_TRANSCRIPT_TERMINAL_INPUT,
+            0,
+            0,
+            &[],
+            bytes,
+        )
     }
 
     pub fn resize(&self, cols: i32, rows: i32) -> Result<(), u32> {
@@ -755,8 +834,19 @@ impl VmRecord {
         if host.exit_code().is_some() {
             return Err(contract::MC_HOST_INVALID_STATE);
         }
+        self.can_record(8)?;
         host.resize_terminal(cols, rows)
-            .map_err(|_| contract::MC_HOST_KERNEL_ERROR)
+            .map_err(|_| contract::MC_HOST_KERNEL_ERROR)?;
+        let mut head = [0u8; 8];
+        head[..4].copy_from_slice(&cols.to_le_bytes());
+        head[4..].copy_from_slice(&rows.to_le_bytes());
+        self.record(
+            contract::MC_HOST_TRANSCRIPT_TERMINAL_RESIZE,
+            0,
+            0,
+            &head,
+            &[],
+        )
     }
 
     pub fn drive(
@@ -793,11 +883,10 @@ impl VmRecord {
                 return Err(contract::MC_HOST_POISONED);
             }
         }
-        if let (Some(current), Some(inputs)) = (&self.ambient, ambient) {
-            current
-                .set(inputs)
-                .map_err(|()| contract::MC_HOST_INVALID_ARGUMENT)?;
+        if let Some(inputs) = ambient {
+            self.set_ambient(inputs)?;
         }
+        let _driving = self.relay.as_deref().map(Driving::begin);
         let mut ticks = 0;
         let mut stop_reason = contract::MC_HOST_DRIVE_STOP_BUDGET;
         for _ in 0..max_ticks {
@@ -848,6 +937,9 @@ impl VmRecord {
                 }
             };
             ticks += 1;
+            if let Some(relay) = &self.relay {
+                relay.tick();
+            }
             let operations = self.live_operations()?;
             for operation in &operations {
                 if operation.poll_exec(host).is_err() {
@@ -920,6 +1012,22 @@ impl VmRecord {
             stop_reason,
             report: self.report(host)?,
         })
+    }
+}
+
+/// Marks a relay as being driven for as long as the drive holds it.
+struct Driving<'a>(&'a Relay);
+
+impl<'a> Driving<'a> {
+    fn begin(relay: &'a Relay) -> Self {
+        relay.set_driving(true);
+        Self(relay)
+    }
+}
+
+impl Drop for Driving<'_> {
+    fn drop(&mut self) {
+        self.0.set_driving(false);
     }
 }
 
@@ -2452,6 +2560,9 @@ impl RuntimeState {
             baseline.as_ref().map(|record| record.bytes.as_slice()),
         )
         .map_err(|_| contract::MC_HOST_SNAPSHOT_ERROR)?;
+        if let Some(relay) = &vm.relay {
+            relay.mark_snapshot(&description.content_digest)?;
+        }
         let mut resources = self
             .resources
             .lock()
@@ -2901,12 +3012,126 @@ impl RuntimeState {
 
     pub fn operation_cancel(&self, handle: u64) -> Result<(), u32> {
         let record = self.operation(handle)?;
-        let vm = self.vm(record.vm)?;
-        let mut host = vm.host.try_lock().map_err(|_| contract::MC_HOST_BUSY)?;
-        match host.as_mut() {
-            Some(host) => record.cancel(host),
-            None => record.cancel_after_store_drop(),
+        self.vm(record.vm)?.cancel_operation(&record)
+    }
+
+    /// Give a started operation its place in its VM's order and record the
+    /// request that started it.
+    pub fn record_operation_start(
+        &self,
+        vm_handle: u64,
+        operation: u64,
+        frame: &[u8],
+    ) -> Result<(), u32> {
+        let vm = self.vm(vm_handle)?;
+        let Some(relay) = vm.relay.as_ref().filter(|relay| relay.deterministic()) else {
+            return Ok(());
+        };
+        let record = self.operation(operation)?;
+        let ordinal = relay.next_operation()?;
+        record.set_ordinal(ordinal);
+        relay.record(
+            contract::MC_HOST_TRANSCRIPT_OPERATION_START,
+            record.kind,
+            ordinal,
+            &[],
+            frame,
+        )
+    }
+
+    /// Apply one recorded entry: drive the VM to the entry's tick, then let the
+    /// entry take effect there. Returns the operation an OPERATION_START entry
+    /// started, and zero otherwise.
+    pub fn replay_apply(&self, vm_handle: u64, frame: &[u8]) -> Result<u64, u32> {
+        let entry =
+            EffectTranscriptEntry::decode(frame).map_err(|_| contract::MC_HOST_INVALID_ARGUMENT)?;
+        let vm = self.vm(vm_handle)?;
+        let relay = vm
+            .relay
+            .as_ref()
+            .filter(|relay| relay.deterministic())
+            .ok_or(contract::MC_HOST_UNSUPPORTED)?;
+        let target = u64::try_from(entry.tick).map_err(|_| contract::MC_HOST_INVALID_ARGUMENT)?;
+        let identity =
+            u64::try_from(entry.event_id).map_err(|_| contract::MC_HOST_INVALID_ARGUMENT)?;
+        loop {
+            let now = relay.ticks();
+            if now == target {
+                break;
+            }
+            if now > target {
+                return Err(contract::MC_HOST_REPLAY_DIVERGED);
+            }
+            let step = u32::try_from(target - now)
+                .unwrap_or(u32::MAX)
+                .min(vm.max_drive_ticks);
+            let driven = vm.drive(step, 0, None)?;
+            if driven.ticks == 0 {
+                return Err(
+                    if driven.stop_reason == contract::MC_HOST_DRIVE_STOP_EXITED {
+                        contract::MC_HOST_REPLAY_DIVERGED
+                    } else {
+                        contract::MC_HOST_WOULD_BLOCK
+                    },
+                );
+            }
         }
+        match entry.direction {
+            contract::MC_HOST_TRANSCRIPT_REQUEST => {
+                relay.replay_request(entry.kind, identity, &entry.head, &entry.body)?
+            }
+            contract::MC_HOST_TRANSCRIPT_RESPONSE => relay.replay_response(
+                entry.kind,
+                identity,
+                entry.failed,
+                &entry.head,
+                &entry.body,
+            )?,
+            contract::MC_HOST_TRANSCRIPT_WS_INBOUND => {
+                relay.replay_socket_push(identity, &entry.body)?
+            }
+            contract::MC_HOST_TRANSCRIPT_WS_CLOSE => relay.replay_socket_close(identity)?,
+            contract::MC_HOST_TRANSCRIPT_ACK => relay.replay_ack(entry.kind, identity)?,
+            contract::MC_HOST_TRANSCRIPT_RELEASE => relay.replay_release(identity)?,
+            contract::MC_HOST_TRANSCRIPT_AMBIENT => {
+                let head: [u8; 24] = entry
+                    .head
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| contract::MC_HOST_INVALID_ARGUMENT)?;
+                vm.set_ambient(AmbientInputs {
+                    wall_ms: i64::from_le_bytes(head[..8].try_into().expect("eight bytes")),
+                    monotonic_ms: i64::from_le_bytes(head[8..16].try_into().expect("eight bytes")),
+                    entropy_seed: u64::from_le_bytes(head[16..].try_into().expect("eight bytes")),
+                })?
+            }
+            contract::MC_HOST_TRANSCRIPT_TERMINAL_INPUT => vm.input(&entry.body)?,
+            contract::MC_HOST_TRANSCRIPT_TERMINAL_RESIZE => {
+                let head: [u8; 8] = entry
+                    .head
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| contract::MC_HOST_INVALID_ARGUMENT)?;
+                vm.resize(
+                    i32::from_le_bytes(head[..4].try_into().expect("four bytes")),
+                    i32::from_le_bytes(head[4..].try_into().expect("four bytes")),
+                )?
+            }
+            contract::MC_HOST_TRANSCRIPT_OPERATION_START => {
+                return super::operation_api::start_frame(self, vm_handle, &entry.body);
+            }
+            contract::MC_HOST_TRANSCRIPT_OPERATION_CANCEL => {
+                let record = vm
+                    .live_operations()?
+                    .into_iter()
+                    .find(|record| record.ordinal() == identity)
+                    .ok_or(contract::MC_HOST_REPLAY_DIVERGED)?;
+                vm.cancel_operation(&record)?
+            }
+            contract::MC_HOST_TRANSCRIPT_SNAPSHOT => relay.mark_snapshot(&entry.head)?,
+            _ => return Err(contract::MC_HOST_INVALID_ARGUMENT),
+        }
+        Ok(0)
     }
 
     pub fn operation_close(&self, handle: u64) -> Result<(), u32> {

@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #define MC_HOST_ABI_MAJOR UINT16_C(1)
-#define MC_HOST_ABI_MINOR UINT16_C(3)
+#define MC_HOST_ABI_MINOR UINT16_C(4)
 #define MC_HOST_LAYOUT_HEADER_SIZE 8
 #define MC_HOST_LAYOUT_HEADER_ALIGN 4
 #define MC_HOST_LAYOUT_HEADER_SIZE_OFFSET 0
@@ -114,7 +114,7 @@
 #define MC_HOST_LAYOUT_DRIVE_OPTIONS_WALL_MS_OFFSET 24
 #define MC_HOST_LAYOUT_DRIVE_OPTIONS_MONOTONIC_MS_OFFSET 32
 #define MC_HOST_LAYOUT_DRIVE_OPTIONS_ENTROPY_SEED_OFFSET 40
-#define MC_HOST_LAYOUT_VM_STATUS_SIZE 72
+#define MC_HOST_LAYOUT_VM_STATUS_SIZE 80
 #define MC_HOST_LAYOUT_VM_STATUS_ALIGN 8
 #define MC_HOST_LAYOUT_VM_STATUS_HEADER_OFFSET 0
 #define MC_HOST_LAYOUT_VM_STATUS_STATE_OFFSET 8
@@ -129,7 +129,8 @@
 #define MC_HOST_LAYOUT_VM_STATUS_WORKERS_OFFSET 56
 #define MC_HOST_LAYOUT_VM_STATUS_ACTIVE_EFFECTS_OFFSET 60
 #define MC_HOST_LAYOUT_VM_STATUS_MONOTONIC_MS_OFFSET 64
-#define MC_HOST_LAYOUT_DRIVE_RESULT_SIZE 88
+#define MC_HOST_LAYOUT_VM_STATUS_TICKS_OFFSET 72
+#define MC_HOST_LAYOUT_DRIVE_RESULT_SIZE 96
 #define MC_HOST_LAYOUT_DRIVE_RESULT_ALIGN 8
 #define MC_HOST_LAYOUT_DRIVE_RESULT_HEADER_OFFSET 0
 #define MC_HOST_LAYOUT_DRIVE_RESULT_TICKS_OFFSET 8
@@ -259,7 +260,7 @@
 #define MC_HOST_LAYOUT_EFFECT_STATS_REFUSED_HTTP_OFFSET 56
 #define MC_HOST_LAYOUT_EFFECT_STATS_REFUSED_WS_OFFSET 64
 #define MC_HOST_LAYOUT_EFFECT_STATS_REFUSED_APPROVAL_OFFSET 72
-#define MC_HOST_LAYOUT_EFFECT_API_SIZE 136
+#define MC_HOST_LAYOUT_EFFECT_API_SIZE 144
 #define MC_HOST_LAYOUT_EFFECT_API_ALIGN 8
 #define MC_HOST_LAYOUT_EFFECT_API_HEADER_OFFSET 0
 #define MC_HOST_LAYOUT_EFFECT_API_NEXT_OFFSET 8
@@ -278,6 +279,7 @@
 #define MC_HOST_LAYOUT_EFFECT_API_STATS_OFFSET 112
 #define MC_HOST_LAYOUT_EFFECT_API_TRANSCRIPT_NEXT_OFFSET 120
 #define MC_HOST_LAYOUT_EFFECT_API_TRANSCRIPT_ACK_OFFSET 128
+#define MC_HOST_LAYOUT_EFFECT_API_TRANSCRIPT_REPLAY_OFFSET 136
 #define MC_HOST_OK UINT32_C(0)
 #define MC_HOST_BUFFER_TOO_SMALL UINT32_C(1)
 #define MC_HOST_WOULD_BLOCK UINT32_C(2)
@@ -298,6 +300,7 @@
 #define MC_HOST_POISONED UINT32_C(17)
 #define MC_HOST_INTERNAL UINT32_C(18)
 #define MC_HOST_OUTPUT_LOST UINT32_C(19)
+#define MC_HOST_REPLAY_DIVERGED UINT32_C(20)
 #define MC_HOST_IFACE_VM_V1 UINT32_C(1)
 #define MC_HOST_IFACE_OPERATION_V1 UINT32_C(2)
 #define MC_HOST_IFACE_EFFECT_V1 UINT32_C(3)
@@ -323,6 +326,7 @@
 #define MC_HOST_FEATURE_WS_EFFECT UINT64_C(8192)
 #define MC_HOST_FEATURE_NATIVE_CONNECTION UINT64_C(16384)
 #define MC_HOST_FEATURE_LIVE_ATTACHMENT UINT64_C(32768)
+#define MC_HOST_FEATURE_REPLAY UINT64_C(65536)
 #define MC_HOST_DEFAULT_MAX_VMS UINT32_C(16)
 #define MC_HOST_DEFAULT_MAX_DRIVE_TICKS UINT32_C(1000)
 #define MC_HOST_DEFAULT_MAX_OUTPUT_BYTES UINT32_C(4194304)
@@ -433,6 +437,14 @@
 #define MC_HOST_TRANSCRIPT_RESPONSE UINT32_C(2)
 #define MC_HOST_TRANSCRIPT_WS_INBOUND UINT32_C(3)
 #define MC_HOST_TRANSCRIPT_WS_CLOSE UINT32_C(4)
+#define MC_HOST_TRANSCRIPT_ACK UINT32_C(5)
+#define MC_HOST_TRANSCRIPT_RELEASE UINT32_C(6)
+#define MC_HOST_TRANSCRIPT_AMBIENT UINT32_C(7)
+#define MC_HOST_TRANSCRIPT_TERMINAL_INPUT UINT32_C(8)
+#define MC_HOST_TRANSCRIPT_TERMINAL_RESIZE UINT32_C(9)
+#define MC_HOST_TRANSCRIPT_OPERATION_START UINT32_C(10)
+#define MC_HOST_TRANSCRIPT_OPERATION_CANCEL UINT32_C(11)
+#define MC_HOST_TRANSCRIPT_SNAPSHOT UINT32_C(12)
 
 
 /* Portable message codec. Decoded byte views borrow the input frame. */
@@ -2186,10 +2198,11 @@ static inline mc_host_wire_result mc_host_wire_encode_live_attachment_manifest(c
     }
     return MC_HOST_WIRE_OK;
 }
-#define MC_HOST_WIRE_EFFECT_TRANSCRIPT_ENTRY_MAX_FRAME_BYTES ((size_t)UINT32_C(16777472))
+#define MC_HOST_WIRE_EFFECT_TRANSCRIPT_ENTRY_MAX_FRAME_BYTES ((size_t)UINT32_C(18874624))
 
 typedef struct mc_host_wire_effect_transcript_entry {
     int64_t sequence;
+    int64_t tick;
     uint32_t direction;
     uint32_t kind;
     int64_t event_id;
@@ -2199,12 +2212,13 @@ typedef struct mc_host_wire_effect_transcript_entry {
 } mc_host_wire_effect_transcript_entry;
 static inline mc_host_wire_result mc_host_wire_decode_effect_transcript_entry(const uint8_t *data, size_t len, mc_host_wire_effect_transcript_entry *out) {
     if (!out || (len && !data)) return MC_HOST_WIRE_INVALID_ARGUMENT;
-    if (len > 16777472) return MC_HOST_WIRE_TOO_LARGE;
+    if (len > 18874624) return MC_HOST_WIRE_TOO_LARGE;
     memset(out, 0, sizeof(*out));
     mc_host_wire_reader r = {data, len, 0, MC_HOST_WIRE_OK};
     if (mc_host_wire_get_u16(&r) != 56 && r.error == MC_HOST_WIRE_OK) return MC_HOST_WIRE_WRONG_MESSAGE;
-    if (mc_host_wire_get_u8(&r) != 1 && r.error == MC_HOST_WIRE_OK) return MC_HOST_WIRE_UNSUPPORTED_VERSION;
+    if (mc_host_wire_get_u8(&r) != 2 && r.error == MC_HOST_WIRE_OK) return MC_HOST_WIRE_UNSUPPORTED_VERSION;
         out->sequence = mc_host_wire_get_u64(&r);
+        out->tick = mc_host_wire_get_u64(&r);
         out->direction = mc_host_wire_get_u32(&r);
         out->kind = mc_host_wire_get_u32(&r);
         out->event_id = mc_host_wire_get_u64(&r);
@@ -2219,8 +2233,9 @@ static inline mc_host_wire_result mc_host_wire_encode_effect_transcript_entry(co
     for (int pass = 0; pass < 2; ++pass) {
         mc_host_wire_writer w = {pass ? data : NULL, capacity, 0, MC_HOST_WIRE_OK};
         mc_host_wire_put_u16(&w, 56);
-        mc_host_wire_put_u8(&w, 1);
+        mc_host_wire_put_u8(&w, 2);
             mc_host_wire_put_u64(&w, (uint64_t)value->sequence);
+            mc_host_wire_put_u64(&w, (uint64_t)value->tick);
             mc_host_wire_put_u32(&w, (uint32_t)value->direction);
             mc_host_wire_put_u32(&w, (uint32_t)value->kind);
             mc_host_wire_put_u64(&w, (uint64_t)value->event_id);
@@ -2229,7 +2244,7 @@ static inline mc_host_wire_result mc_host_wire_encode_effect_transcript_entry(co
             mc_host_wire_put_bytes(&w, value->head, 0);
             mc_host_wire_put_bytes(&w, value->body, 0);
         if (w.error != MC_HOST_WIRE_OK) return w.error;
-        if (w.off > 16777472) return MC_HOST_WIRE_TOO_LARGE;
+        if (w.off > 18874624) return MC_HOST_WIRE_TOO_LARGE;
         if (!pass) { *required = w.off; if (capacity < w.off) return MC_HOST_WIRE_BUFFER_TOO_SMALL; }
     }
     return MC_HOST_WIRE_OK;

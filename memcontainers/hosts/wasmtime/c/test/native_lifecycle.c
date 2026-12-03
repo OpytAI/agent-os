@@ -2539,6 +2539,384 @@ static void verify_ambient_inputs(const mc_host_api_v1 *api, const mc_host_vm_ap
     check(api->runtime_close(runtime, NULL), "close ambient runtime");
 }
 
+#define REPLAY_MAX_ENTRIES 256
+
+typedef struct {
+    uint8_t *frames[REPLAY_MAX_ENTRIES];
+    size_t lengths[REPLAY_MAX_ENTRIES];
+    size_t count;
+} replay_log;
+
+/* Take every recorded entry out of a VM's transcript. */
+static void drain_transcript(const mc_host_effect_api_v1 *effect_api, mc_host_runtime_t runtime,
+                             mc_host_handle_t vm, replay_log *log) {
+    for (;;) {
+        mc_host_buffer_v1 buffer = {0};
+        mc_host_result_t status = effect_api->transcript_next(runtime, vm, &buffer, NULL);
+        if (status == MC_HOST_WOULD_BLOCK)
+            return;
+        need(status == MC_HOST_BUFFER_TOO_SMALL && buffer.required > 0 &&
+                 log->count < REPLAY_MAX_ENTRIES,
+             "probe replay transcript entry");
+        uint8_t *bytes = malloc((size_t)buffer.required);
+        need(bytes != NULL, "allocate replay transcript entry");
+        buffer.data = bytes;
+        buffer.capacity = buffer.required;
+        check(effect_api->transcript_next(runtime, vm, &buffer, NULL),
+              "read replay transcript entry");
+        mc_host_wire_effect_transcript_entry entry;
+        need(mc_host_wire_decode_effect_transcript_entry(bytes, (size_t)buffer.required, &entry) ==
+                 MC_HOST_WIRE_OK,
+             "decode replay transcript entry");
+        check(effect_api->transcript_ack(runtime, vm, (uint64_t)entry.sequence, NULL),
+              "ack replay transcript entry");
+        log->frames[log->count] = bytes;
+        log->lengths[log->count] = (size_t)buffer.required;
+        ++log->count;
+    }
+}
+
+static void free_log(replay_log *log) {
+    for (size_t index = 0; index < log->count; ++index)
+        free(log->frames[index]);
+    log->count = 0;
+}
+
+/* Answer a guest HTTP request with a small streamed body. */
+static void answer_http(const mc_host_effect_api_v1 *effect_api, mc_host_runtime_t runtime,
+                        mc_host_handle_t event, uint32_t kind) {
+    need(kind == MC_HOST_EVENT_HTTP_REQUEST, "replay run issues only HTTP requests");
+    wire payload = {0}, answer = {0};
+    const char head[] = "200 OK\r\nContent-Length: 3\r\n\r\n";
+    mc_host_wire_http_effect_response http_response = {
+        .failed = 0, .head = {(const uint8_t *)head, sizeof(head) - 1}, .body = {NULL, 0}};
+    need(mc_host_wire_encode_http_effect_response(&http_response, payload.bytes,
+                                                  sizeof(payload.bytes),
+                                                  &payload.length) == MC_HOST_WIRE_OK,
+         "encode replay HTTP response");
+    mc_host_wire_effect_response envelope = {.kind = MC_HOST_EVENT_HTTP_REQUEST,
+                                             .event_id = (int64_t)event,
+                                             .payload = {payload.bytes, payload.length}};
+    need(mc_host_wire_encode_effect_response(&envelope, answer.bytes, sizeof(answer.bytes),
+                                             &answer.length) == MC_HOST_WIRE_OK,
+         "encode replay effect response");
+    check(effect_api->response_begin(runtime, event,
+                                     (mc_host_bytes_v1){answer.bytes, answer.length}, 3, NULL),
+          "begin replay HTTP response");
+    check(effect_api->response_write(runtime, event, (mc_host_bytes_v1){(const uint8_t *)"abc", 3},
+                                     NULL),
+          "write replay HTTP response");
+    check(effect_api->response_finish(runtime, event, NULL), "finish replay HTTP response");
+}
+
+/* Drive a VM until an operation that needs no answers is complete. */
+static void finish_operation(const mc_host_vm_api_v1 *vm_api,
+                             const mc_host_operation_api_v1 *op_api, mc_host_runtime_t runtime,
+                             mc_host_handle_t vm, mc_host_handle_t operation) {
+    mc_host_operation_status_v1 status = MC_HOST_INIT(mc_host_operation_status_v1);
+    for (int attempt = 0; attempt < 2048; ++attempt) {
+        check(op_api->poll(runtime, operation, &status, NULL), "poll replay setup operation");
+        if (status.state == MC_HOST_OP_READY)
+            break;
+        mc_host_drive_options_v1 options = MC_HOST_INIT(mc_host_drive_options_v1);
+        options.max_ticks = 128;
+        options.stop_mask = MC_HOST_DRIVE_ON_OPERATION;
+        mc_host_drive_result_v1 driven = MC_HOST_INIT(mc_host_drive_result_v1);
+        check(vm_api->vm_drive(runtime, vm, &options, &driven, NULL),
+              "drive replay setup operation");
+    }
+    need(status.state == MC_HOST_OP_READY, "replay setup operation completes");
+    check(op_api->close(runtime, operation, NULL), "close replay setup operation");
+}
+
+static void exec_stdout(const mc_host_operation_api_v1 *op_api, mc_host_runtime_t runtime,
+                        mc_host_handle_t operation, char *out, size_t capacity) {
+    mc_host_operation_status_v1 status = MC_HOST_INIT(mc_host_operation_status_v1);
+    check(op_api->poll(runtime, operation, &status, NULL), "poll replay command");
+    uint8_t result[4096];
+    need(status.state == MC_HOST_OP_READY && status.result_length < sizeof(result),
+         "replay command is complete");
+    mc_host_buffer_v1 buffer = {result, sizeof(result), 0};
+    check(op_api->result(runtime, operation, &buffer, NULL), "read replay command result");
+    mc_host_wire_operation_result decoded;
+    mc_host_wire_exec_outcome outcome;
+    need(mc_host_wire_decode_operation_result(result, buffer.required, &decoded) ==
+                 MC_HOST_WIRE_OK &&
+             mc_host_wire_decode_exec_outcome(decoded.payload.data, decoded.payload.len,
+                                              &outcome) == MC_HOST_WIRE_OK &&
+             outcome.stdout.len > 0 && outcome.stdout.len < capacity,
+         "replay command prints its readings");
+    memcpy(out, outcome.stdout.data, outcome.stdout.len);
+    out[outcome.stdout.len] = 0;
+    check(op_api->close(runtime, operation, NULL), "close replay command");
+}
+
+static mc_host_handle_t restore_for_replay(const mc_host_vm_api_v1 *vm_api,
+                                           mc_host_runtime_t runtime, mc_host_handle_t kernel,
+                                           mc_host_handle_t plan, const uint8_t *snapshot,
+                                           uint64_t snapshot_length, const uint8_t *manifest,
+                                           uint64_t manifest_length) {
+    mc_host_vm_restore_options_v1 restore = MC_HOST_INIT(mc_host_vm_restore_options_v1);
+    restore.snapshot = (mc_host_bytes_v1){snapshot, snapshot_length};
+    restore.mode = MC_HOST_RESTORE_STRICT;
+    restore.flags = MC_HOST_VM_RESTORE_DETERMINISTIC;
+    restore.wall_ms = INT64_C(1800000000000);
+    restore.entropy_seed = 42;
+    mc_host_handle_t vm = 0;
+    check(vm_api->vm_restore_attached(runtime, kernel, plan, &restore,
+                                      (mc_host_bytes_v1){manifest, manifest_length}, &vm, NULL),
+          "restore the snapshot a recording starts at");
+    return vm;
+}
+
+static uint8_t *capture_full(const mc_host_snapshot_api_v1 *snap_api, mc_host_runtime_t runtime,
+                             mc_host_handle_t vm, mc_host_snapshot_info_v1 *info) {
+    mc_host_snapshot_begin_options_v1 capture = MC_HOST_INIT(mc_host_snapshot_begin_options_v1);
+    capture.mode = MC_HOST_SNAPSHOT_FULL;
+    mc_host_handle_t snapshot = 0;
+    check(snap_api->begin(runtime, vm, &capture, &snapshot, info, NULL), "capture replay VM");
+    uint8_t *bytes = snapshot_bytes(snap_api, runtime, snapshot, info->length);
+    check(snap_api->finish(runtime, snapshot, NULL), "finish replay capture");
+    return bytes;
+}
+
+/* A recorded run, replayed from the snapshot it started at, ends in the same
+ * machine: the same output, the same transcript, and a byte-identical snapshot. */
+static void verify_replay(const mc_host_api_v1 *api, const mc_host_vm_api_v1 *vm_api,
+                          const mc_host_operation_api_v1 *op_api,
+                          const mc_host_snapshot_api_v1 *snap_api,
+                          const mc_host_effect_api_v1 *effect_api,
+                          const mc_host_attachment_api_v1 *attachment_api,
+                          const uint8_t *kernel_bytes, size_t kernel_length, const uint8_t *image,
+                          size_t image_length) {
+    mc_host_runtime_options_v1 runtime_options = MC_HOST_INIT(mc_host_runtime_options_v1);
+    mc_host_runtime_t runtime = 0;
+    check(api->runtime_create(&runtime_options, &runtime, NULL), "create replay runtime");
+    mc_host_handle_t kernel = 0;
+    mc_host_kernel_info_v1 kernel_info = MC_HOST_INIT(mc_host_kernel_info_v1);
+    check(vm_api->kernel_load(runtime, (mc_host_bytes_v1){kernel_bytes, kernel_length}, &kernel,
+                              &kernel_info, NULL),
+          "load replay kernel");
+    mc_host_handle_t plan = 0;
+    check(attachment_api->plan_create(runtime, &plan, NULL), "create replay plan");
+    wire http = {0}, http_definition = {0};
+    const char transport_name[] = "replay-http-transport";
+    mc_host_wire_http_application_attachment http_attachment = {
+        .identity = {(const uint8_t *)transport_name, sizeof(transport_name) - 1}};
+    need(mc_host_wire_encode_http_application_attachment(
+             &http_attachment, http.bytes, sizeof(http.bytes), &http.length) == MC_HOST_WIRE_OK,
+         "encode replay HTTP attachment");
+    mc_host_wire_attachment_definition http_entry = {.kind = MC_HOST_ATTACHMENT_HTTP_APPLICATION,
+                                                     .payload = {http.bytes, http.length}};
+    need(mc_host_wire_encode_attachment_definition(&http_entry, http_definition.bytes,
+                                                   sizeof(http_definition.bytes),
+                                                   &http_definition.length) == MC_HOST_WIRE_OK,
+         "encode replay attachment definition");
+    check(
+        attachment_api->plan_add(
+            runtime, plan, (mc_host_bytes_v1){http_definition.bytes, http_definition.length}, NULL),
+        "register replay HTTP transport");
+    check(attachment_api->plan_seal(runtime, plan, NULL), "seal replay plan");
+
+    /* The starting point: a booted VM, captured, with its attachment manifest. */
+    mc_host_bytes_v1 layer = {image, image_length};
+    mc_host_vm_create_options_v1 create = MC_HOST_INIT(mc_host_vm_create_options_v1);
+    create.layers = &layer;
+    create.layer_count = 1;
+    create.requested_workers = -1;
+    create.flags = MC_HOST_VM_CREATE_DETERMINISTIC;
+    create.wall_ms = INT64_C(1700000000000);
+    create.entropy_seed = 7;
+    mc_host_handle_t vm = 0;
+    check(vm_api->vm_create(runtime, kernel, plan, &create, &vm, NULL), "boot replay origin VM");
+    boot_to_prompt(vm_api, runtime, vm);
+    mc_host_snapshot_begin_options_v1 capture = MC_HOST_INIT(mc_host_snapshot_begin_options_v1);
+    capture.mode = MC_HOST_SNAPSHOT_FULL;
+    mc_host_handle_t origin_handle = 0;
+    mc_host_snapshot_info_v1 origin_info = MC_HOST_INIT(mc_host_snapshot_info_v1);
+    check(snap_api->begin(runtime, vm, &capture, &origin_handle, &origin_info, NULL),
+          "capture replay origin");
+    uint8_t *origin = snapshot_bytes(snap_api, runtime, origin_handle, origin_info.length);
+    mc_host_buffer_v1 manifest_probe = {NULL, 0, 0};
+    need(snap_api->attachment_manifest(runtime, origin_handle, &manifest_probe, NULL) ==
+                 MC_HOST_BUFFER_TOO_SMALL &&
+             manifest_probe.required > 0,
+         "probe replay origin manifest");
+    uint8_t *manifest = malloc(manifest_probe.required);
+    need(manifest != NULL, "allocate replay origin manifest");
+    mc_host_buffer_v1 manifest_buffer = {manifest, manifest_probe.required, 0};
+    check(snap_api->attachment_manifest(runtime, origin_handle, &manifest_buffer, NULL),
+          "read replay origin manifest");
+    check(snap_api->finish(runtime, origin_handle, NULL), "finish replay origin capture");
+    mc_host_vm_status_v1 status = MC_HOST_INIT(mc_host_vm_status_v1);
+    check(vm_api->vm_status(runtime, vm, &status, NULL), "read status after a snapshot");
+    need(status.ticks == 0, "a snapshot returns the tick count to zero");
+    check(vm_api->vm_close(runtime, vm, NULL), "close replay origin VM");
+
+    /* The recording: a script that fetches twice, run between readings of the
+     * clock and entropy, with the ambient inputs replaced part way through. */
+    const char script[] =
+        "local s=require('sys'); local a=assert(s.net.fetch('http://replay.test/a')); "
+        "print('a', a.status); local b=assert(s.net.fetch('http://replay.test/b')); "
+        "print('b', b.status)";
+    const char command[] = "date +%s; od -An -tx1 -N8 /dev/random; luau /tmp/replay.luau; "
+                           "date +%s; od -An -tx1 -N8 /dev/random; echo replay-done";
+    mc_host_handle_t recorded =
+        restore_for_replay(vm_api, runtime, kernel, plan, origin, origin_info.length, manifest,
+                           manifest_buffer.required);
+    wire write = filesystem_request(MC_HOST_OP_FS_WRITE, "/tmp/replay.luau",
+                                    (const uint8_t *)script, sizeof(script) - 1);
+    mc_host_handle_t operation = 0;
+    check(op_api->start(runtime, recorded, (mc_host_bytes_v1){write.bytes, write.length},
+                        &operation, NULL),
+          "write recorded script");
+    finish_operation(vm_api, op_api, runtime, recorded, operation);
+    wire request = shell_request(command);
+    check(op_api->start(runtime, recorded, (mc_host_bytes_v1){request.bytes, request.length},
+                        &operation, NULL),
+          "start recorded command");
+    mc_host_operation_status_v1 op_status = MC_HOST_INIT(mc_host_operation_status_v1);
+    int answered = 0, ambient_replaced = 0;
+    for (int attempt = 0; attempt < 8192; ++attempt) {
+        mc_host_drive_options_v1 options = MC_HOST_INIT(mc_host_drive_options_v1);
+        options.max_ticks = 128;
+        options.stop_mask = MC_HOST_DRIVE_ON_OPERATION | MC_HOST_DRIVE_ON_EFFECT;
+        if (answered == 1 && !ambient_replaced) {
+            check(vm_api->vm_status(runtime, recorded, &status, NULL),
+                  "read monotonic position in recording");
+            options.flags = MC_HOST_DRIVE_SET_AMBIENT;
+            options.wall_ms = INT64_C(1900000000000);
+            options.monotonic_ms = status.monotonic_ms + 1000;
+            options.entropy_seed = 43;
+            ambient_replaced = 1;
+        }
+        mc_host_drive_result_v1 driven = MC_HOST_INIT(mc_host_drive_result_v1);
+        check(vm_api->vm_drive(runtime, recorded, &options, &driven, NULL),
+              "drive recorded command");
+        check(op_api->poll(runtime, operation, &op_status, NULL), "poll recorded command");
+        if (op_status.state == MC_HOST_OP_READY)
+            break;
+        need(op_status.state == MC_HOST_OP_PENDING, "recorded command stays pending");
+        mc_host_handle_t event = 0;
+        mc_host_effect_info_v1 info = MC_HOST_INIT(mc_host_effect_info_v1);
+        mc_host_result_t next = effect_api->next(runtime, recorded, 0, &event, &info, NULL);
+        if (next == MC_HOST_WOULD_BLOCK)
+            continue;
+        check(next, "lease recorded HTTP request");
+        answer_http(effect_api, runtime, event, info.kind);
+        ++answered;
+    }
+    need(op_status.state == MC_HOST_OP_READY && answered == 2 && ambient_replaced,
+         "recorded command fetches twice across an ambient change");
+    char recorded_stdout[1024], replayed_stdout[1024];
+    exec_stdout(op_api, runtime, operation, recorded_stdout, sizeof(recorded_stdout));
+    need(strstr(recorded_stdout, "1800000000") != NULL &&
+             strstr(recorded_stdout, "1900000000") != NULL &&
+             strstr(recorded_stdout, "b\t200") != NULL &&
+             strstr(recorded_stdout, "replay-done") != NULL,
+         "recorded command saw both wall clocks and both answers");
+    mc_host_snapshot_info_v1 recorded_info = MC_HOST_INIT(mc_host_snapshot_info_v1);
+    uint8_t *recorded_end = capture_full(snap_api, runtime, recorded, &recorded_info);
+    replay_log log = {0};
+    drain_transcript(effect_api, runtime, recorded, &log);
+    need(log.count == 8, "the recording holds every input of the run");
+    check(vm_api->vm_close(runtime, recorded, NULL), "close recorded VM");
+
+    /* The replay: the same snapshot, the same ambient inputs, the recorded entries. */
+    mc_host_handle_t replayed =
+        restore_for_replay(vm_api, runtime, kernel, plan, origin, origin_info.length, manifest,
+                           manifest_buffer.required);
+    mc_host_handle_t replayed_write = 0, replayed_operation = 0;
+    for (size_t index = 0; index < log.count; ++index) {
+        mc_host_handle_t started = 0;
+        check(effect_api->transcript_replay(
+                  runtime, replayed, (mc_host_bytes_v1){log.frames[index], log.lengths[index]},
+                  &started, NULL),
+              "apply recorded entry");
+        if (started != 0) {
+            need(replayed_operation == 0, "the recording starts two operations");
+            if (replayed_write == 0)
+                replayed_write = started;
+            else
+                replayed_operation = started;
+        }
+    }
+    need(replayed_write != 0 && replayed_operation != 0, "replay restarts the recorded operations");
+    check(op_api->poll(runtime, replayed_write, &op_status, NULL), "poll replayed script write");
+    need(op_status.state == MC_HOST_OP_READY, "replayed script write is complete");
+    check(op_api->close(runtime, replayed_write, NULL), "close replayed script write");
+    exec_stdout(op_api, runtime, replayed_operation, replayed_stdout, sizeof(replayed_stdout));
+    need(strcmp(recorded_stdout, replayed_stdout) == 0, "replay prints what the recording printed");
+    mc_host_snapshot_info_v1 replayed_info = MC_HOST_INIT(mc_host_snapshot_info_v1);
+    uint8_t *replayed_end = capture_full(snap_api, runtime, replayed, &replayed_info);
+    need(replayed_info.length == recorded_info.length &&
+             memcmp(replayed_info.content_digest, recorded_info.content_digest,
+                    sizeof(recorded_info.content_digest)) == 0 &&
+             memcmp(replayed_end, recorded_end, (size_t)recorded_info.length) == 0,
+         "replay ends in a byte-identical snapshot");
+    replay_log replayed_log = {0};
+    drain_transcript(effect_api, runtime, replayed, &replayed_log);
+    need(replayed_log.count == log.count + 1, "replay records the entries it applied");
+    for (size_t index = 0; index < log.count; ++index) {
+        need(replayed_log.lengths[index] == log.lengths[index] &&
+                 memcmp(replayed_log.frames[index], log.frames[index], log.lengths[index]) == 0,
+             "replay regenerates the recorded transcript");
+    }
+    free_log(&replayed_log);
+    free(replayed_end);
+    check(vm_api->vm_close(runtime, replayed, NULL), "close replayed VM");
+
+    /* A guest that does not repeat the recording is reported, not followed. */
+    mc_host_handle_t diverging =
+        restore_for_replay(vm_api, runtime, kernel, plan, origin, origin_info.length, manifest,
+                           manifest_buffer.required);
+    int diverged = 0;
+    for (size_t index = 0; index < log.count && !diverged; ++index) {
+        mc_host_wire_effect_transcript_entry entry;
+        need(mc_host_wire_decode_effect_transcript_entry(log.frames[index], log.lengths[index],
+                                                         &entry) == MC_HOST_WIRE_OK,
+             "decode recorded entry");
+        mc_host_handle_t started = 0;
+        if (entry.direction == MC_HOST_TRANSCRIPT_REQUEST) {
+            log.frames[index][log.lengths[index] - 1] ^= 1;
+            need(effect_api->transcript_replay(
+                     runtime, diverging, (mc_host_bytes_v1){log.frames[index], log.lengths[index]},
+                     &started, NULL) == MC_HOST_REPLAY_DIVERGED,
+                 "a request the guest did not issue is a divergence");
+            diverged = 1;
+        } else {
+            check(effect_api->transcript_replay(
+                      runtime, diverging, (mc_host_bytes_v1){log.frames[index], log.lengths[index]},
+                      &started, NULL),
+                  "apply entry before the divergence");
+        }
+    }
+    need(diverged, "the recording holds a request");
+    check(vm_api->vm_cancel_and_close(runtime, diverging, NULL), "cancel diverging VM");
+    check(vm_api->vm_close(runtime, diverging, NULL), "finish closing diverging VM");
+
+    mc_host_vm_create_options_v1 plain = MC_HOST_INIT(mc_host_vm_create_options_v1);
+    plain.layers = &layer;
+    plain.layer_count = 1;
+    plain.requested_workers = -1;
+    check(vm_api->vm_create(runtime, kernel, 0, &plain, &vm, NULL),
+          "boot VM that reads the machine clock for replay refusal");
+    mc_host_handle_t started = 0;
+    need(effect_api->transcript_replay(runtime, vm,
+                                       (mc_host_bytes_v1){log.frames[0], log.lengths[0]}, &started,
+                                       NULL) == MC_HOST_UNSUPPORTED,
+         "replay is refused for a VM that reads the machine clock");
+    check(vm_api->vm_close(runtime, vm, NULL), "close machine-clock replay VM");
+
+    free_log(&log);
+    free(recorded_end);
+    free(manifest);
+    free(origin);
+    check(attachment_api->plan_close(runtime, plan, NULL), "close replay plan");
+    check(vm_api->kernel_close(runtime, kernel, NULL), "close replay kernel");
+    check(api->runtime_close(runtime, NULL), "close replay runtime");
+}
+
 static void verify_operation_result_quota(const mc_host_api_v1 *api,
                                           const mc_host_vm_api_v1 *vm_api,
                                           const mc_host_operation_api_v1 *op_api,
@@ -3324,6 +3702,8 @@ int main(int argc, char **argv) {
     verify_identical_capture(&vm_api, &op_api, &snap_api, runtime, kernel_handle, base_image,
                              base_image_length, rust_full, rust_full_length);
     verify_ambient_inputs(&api, &vm_api, &op_api, &snap_api, kernel, kernel_len, image, image_len);
+    verify_replay(&api, &vm_api, &op_api, &snap_api, &effect_api, &attachment_api, kernel,
+                  kernel_len, image, image_len);
     verify_operation_result_quota(&api, &vm_api, &op_api, &output_api, kernel, kernel_len,
                                   base_image, base_image_length);
     free(base_image);

@@ -144,6 +144,7 @@ CHECK_FIELD(mc_host_vm_status_v1, VM_STATUS, pending_commits, PENDING_COMMITS);
 CHECK_FIELD(mc_host_vm_status_v1, VM_STATUS, workers, WORKERS);
 CHECK_FIELD(mc_host_vm_status_v1, VM_STATUS, active_effects, ACTIVE_EFFECTS);
 CHECK_FIELD(mc_host_vm_status_v1, VM_STATUS, monotonic_ms, MONOTONIC_MS);
+CHECK_FIELD(mc_host_vm_status_v1, VM_STATUS, ticks, TICKS);
 
 CHECK_LAYOUT(mc_host_drive_result_v1, DRIVE_RESULT);
 CHECK_FIELD(mc_host_drive_result_v1, DRIVE_RESULT, header, HEADER);
@@ -280,6 +281,7 @@ CHECK_FIELD(mc_host_effect_api_v1, EFFECT_API, cancel, CANCEL);
 CHECK_FIELD(mc_host_effect_api_v1, EFFECT_API, stats, STATS);
 CHECK_FIELD(mc_host_effect_api_v1, EFFECT_API, transcript_next, TRANSCRIPT_NEXT);
 CHECK_FIELD(mc_host_effect_api_v1, EFFECT_API, transcript_ack, TRANSCRIPT_ACK);
+CHECK_FIELD(mc_host_effect_api_v1, EFFECT_API, transcript_replay, TRANSCRIPT_REPLAY);
 CHECK_FIELD(mc_host_operation_api_v1, OPERATION_API, header, HEADER);
 CHECK_FIELD(mc_host_operation_api_v1, OPERATION_API, start, START);
 CHECK_FIELD(mc_host_operation_api_v1, OPERATION_API, poll, POLL);

@@ -1,6 +1,6 @@
 # Native embedder contract
 
-ABI **1.3**.
+ABI **1.4**.
 
 | Constant | Type | Value |
 | --- | --- | ---: |
@@ -24,6 +24,7 @@ ABI **1.3**.
 | `MC_HOST_POISONED` | `u32` | 17 |
 | `MC_HOST_INTERNAL` | `u32` | 18 |
 | `MC_HOST_OUTPUT_LOST` | `u32` | 19 |
+| `MC_HOST_REPLAY_DIVERGED` | `u32` | 20 |
 | `MC_HOST_IFACE_VM_V1` | `u32` | 1 |
 | `MC_HOST_IFACE_OPERATION_V1` | `u32` | 2 |
 | `MC_HOST_IFACE_EFFECT_V1` | `u32` | 3 |
@@ -49,6 +50,7 @@ ABI **1.3**.
 | `MC_HOST_FEATURE_WS_EFFECT` | `u64` | 8192 |
 | `MC_HOST_FEATURE_NATIVE_CONNECTION` | `u64` | 16384 |
 | `MC_HOST_FEATURE_LIVE_ATTACHMENT` | `u64` | 32768 |
+| `MC_HOST_FEATURE_REPLAY` | `u64` | 65536 |
 | `MC_HOST_DEFAULT_MAX_VMS` | `u32` | 16 |
 | `MC_HOST_DEFAULT_MAX_DRIVE_TICKS` | `u32` | 1000 |
 | `MC_HOST_DEFAULT_MAX_OUTPUT_BYTES` | `u32` | 4194304 |
@@ -159,6 +161,14 @@ ABI **1.3**.
 | `MC_HOST_TRANSCRIPT_RESPONSE` | `u32` | 2 |
 | `MC_HOST_TRANSCRIPT_WS_INBOUND` | `u32` | 3 |
 | `MC_HOST_TRANSCRIPT_WS_CLOSE` | `u32` | 4 |
+| `MC_HOST_TRANSCRIPT_ACK` | `u32` | 5 |
+| `MC_HOST_TRANSCRIPT_RELEASE` | `u32` | 6 |
+| `MC_HOST_TRANSCRIPT_AMBIENT` | `u32` | 7 |
+| `MC_HOST_TRANSCRIPT_TERMINAL_INPUT` | `u32` | 8 |
+| `MC_HOST_TRANSCRIPT_TERMINAL_RESIZE` | `u32` | 9 |
+| `MC_HOST_TRANSCRIPT_OPERATION_START` | `u32` | 10 |
+| `MC_HOST_TRANSCRIPT_OPERATION_CANCEL` | `u32` | 11 |
+| `MC_HOST_TRANSCRIPT_SNAPSHOT` | `u32` | 12 |
 
 | Layout | Size | Align |
 | --- | ---: | ---: |
@@ -173,8 +183,8 @@ ABI **1.3**.
 | `VM_CREATE_OPTIONS` | 80 | 8 |
 | `VM_RESTORE_OPTIONS` | 72 | 8 |
 | `DRIVE_OPTIONS` | 48 | 8 |
-| `VM_STATUS` | 72 | 8 |
-| `DRIVE_RESULT` | 88 | 8 |
+| `VM_STATUS` | 80 | 8 |
+| `DRIVE_RESULT` | 96 | 8 |
 | `VM_API` | 104 | 8 |
 | `OUTPUT_RECORD` | 64 | 8 |
 | `OUTPUT_STATS` | 48 | 8 |
@@ -188,7 +198,7 @@ ABI **1.3**.
 | `ATTACHMENT_API` | 56 | 8 |
 | `EFFECT_INFO` | 24 | 8 |
 | `EFFECT_STATS` | 80 | 8 |
-| `EFFECT_API` | 136 | 8 |
+| `EFFECT_API` | 144 | 8 |
 
 | Message | ID | Version | Maximum frame bytes |
 | --- | ---: | ---: | ---: |
@@ -228,4 +238,4 @@ ABI **1.3**.
 | `ToolApprovalRequest` | 51 | 1 | 4194304 |
 | `ToolApprovalResponse` | 52 | 1 | 1048576 |
 | `LiveAttachmentManifest` | 55 | 1 | 1048576 |
-| `EffectTranscriptEntry` | 56 | 1 | 16777472 |
+| `EffectTranscriptEntry` | 56 | 2 | 18874624 |

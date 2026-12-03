@@ -49,7 +49,8 @@ const FEATURE_BITS: u64 = contract::MC_HOST_FEATURE_VM_BASIC
     | contract::MC_HOST_FEATURE_HTTP_EFFECT
     | contract::MC_HOST_FEATURE_WS_EFFECT
     | contract::MC_HOST_FEATURE_NATIVE_CONNECTION
-    | contract::MC_HOST_FEATURE_LIVE_ATTACHMENT;
+    | contract::MC_HOST_FEATURE_LIVE_ATTACHMENT
+    | contract::MC_HOST_FEATURE_REPLAY;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -205,6 +206,7 @@ struct VmStatus {
     workers: u32,
     active_effects: u32,
     monotonic_ms: i64,
+    ticks: u64,
 }
 
 #[repr(C)]
@@ -434,6 +436,7 @@ struct EffectApi {
     stats: unsafe extern "C" fn(u64, u64, *mut EffectStats, *mut Error) -> ResultCode,
     transcript_next: unsafe extern "C" fn(u64, u64, *mut Buffer, *mut Error) -> ResultCode,
     transcript_ack: unsafe extern "C" fn(u64, u64, u64, *mut Error) -> ResultCode,
+    transcript_replay: unsafe extern "C" fn(u64, u64, Bytes, *mut u64, *mut Error) -> ResultCode,
 }
 
 // The manifest in embedder.kdl is checked independently by Rust and C. A
@@ -734,6 +737,7 @@ const _: () = {
         offset_of!(VmStatus, monotonic_ms)
             == contract::MC_HOST_LAYOUT_VM_STATUS_MONOTONIC_MS_OFFSET
     );
+    assert!(offset_of!(VmStatus, ticks) == contract::MC_HOST_LAYOUT_VM_STATUS_TICKS_OFFSET);
     assert!(size_of::<VmStatus>() == contract::MC_HOST_LAYOUT_VM_STATUS_SIZE);
     assert!(align_of::<VmStatus>() == contract::MC_HOST_LAYOUT_VM_STATUS_ALIGN);
     assert!(offset_of!(VmStatus, header) == contract::MC_HOST_LAYOUT_VM_STATUS_HEADER_OFFSET);
@@ -1147,6 +1151,10 @@ const _: () = {
     assert!(
         offset_of!(EffectApi, transcript_ack)
             == contract::MC_HOST_LAYOUT_EFFECT_API_TRANSCRIPT_ACK_OFFSET
+    );
+    assert!(
+        offset_of!(EffectApi, transcript_replay)
+            == contract::MC_HOST_LAYOUT_EFFECT_API_TRANSCRIPT_REPLAY_OFFSET
     );
 };
 

@@ -22,6 +22,7 @@ pub const MC_HOST_HOST_IO: u32 = 16;
 pub const MC_HOST_POISONED: u32 = 17;
 pub const MC_HOST_INTERNAL: u32 = 18;
 pub const MC_HOST_OUTPUT_LOST: u32 = 19;
+pub const MC_HOST_REPLAY_DIVERGED: u32 = 20;
 pub const MC_HOST_IFACE_VM_V1: u32 = 1;
 pub const MC_HOST_IFACE_OPERATION_V1: u32 = 2;
 pub const MC_HOST_IFACE_EFFECT_V1: u32 = 3;
@@ -47,6 +48,7 @@ pub const MC_HOST_FEATURE_HTTP_EFFECT: u64 = 4096;
 pub const MC_HOST_FEATURE_WS_EFFECT: u64 = 8192;
 pub const MC_HOST_FEATURE_NATIVE_CONNECTION: u64 = 16384;
 pub const MC_HOST_FEATURE_LIVE_ATTACHMENT: u64 = 32768;
+pub const MC_HOST_FEATURE_REPLAY: u64 = 65536;
 pub const MC_HOST_DEFAULT_MAX_VMS: u32 = 16;
 pub const MC_HOST_DEFAULT_MAX_DRIVE_TICKS: u32 = 1000;
 pub const MC_HOST_DEFAULT_MAX_OUTPUT_BYTES: u32 = 4194304;
@@ -157,6 +159,14 @@ pub const MC_HOST_TRANSCRIPT_REQUEST: u32 = 1;
 pub const MC_HOST_TRANSCRIPT_RESPONSE: u32 = 2;
 pub const MC_HOST_TRANSCRIPT_WS_INBOUND: u32 = 3;
 pub const MC_HOST_TRANSCRIPT_WS_CLOSE: u32 = 4;
+pub const MC_HOST_TRANSCRIPT_ACK: u32 = 5;
+pub const MC_HOST_TRANSCRIPT_RELEASE: u32 = 6;
+pub const MC_HOST_TRANSCRIPT_AMBIENT: u32 = 7;
+pub const MC_HOST_TRANSCRIPT_TERMINAL_INPUT: u32 = 8;
+pub const MC_HOST_TRANSCRIPT_TERMINAL_RESIZE: u32 = 9;
+pub const MC_HOST_TRANSCRIPT_OPERATION_START: u32 = 10;
+pub const MC_HOST_TRANSCRIPT_OPERATION_CANCEL: u32 = 11;
+pub const MC_HOST_TRANSCRIPT_SNAPSHOT: u32 = 12;
 
 extern crate alloc;
 use alloc::collections::BTreeMap;
@@ -1696,10 +1706,11 @@ impl LiveAttachmentManifest {
     }
 }
 
-/// Ordered external effect input or accepted response. The VM owns this bounded log until acknowledged; it is never part of MCSN.
+/// One input of a deterministic VM, in the order it took effect. `tick` is the VM's tick count when it did. The VM owns this bounded log until acknowledged; it is never part of MCSN.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct EffectTranscriptEntry {
     pub sequence: i64,
+    pub tick: i64,
     pub direction: u32,
     pub kind: u32,
     pub event_id: i64,
@@ -1709,14 +1720,15 @@ pub struct EffectTranscriptEntry {
 }
 
 pub const EFFECT_TRANSCRIPT_ENTRY_MSG_ID: u16 = 56;
-pub const EFFECT_TRANSCRIPT_ENTRY_VERSION: u8 = 1;
-pub const EFFECT_TRANSCRIPT_ENTRY_MAX_FRAME_BYTES: usize = 16777472;
+pub const EFFECT_TRANSCRIPT_ENTRY_VERSION: u8 = 2;
+pub const EFFECT_TRANSCRIPT_ENTRY_MAX_FRAME_BYTES: usize = 18874624;
 impl EffectTranscriptEntry {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         ctl_put_u16(&mut out, EFFECT_TRANSCRIPT_ENTRY_MSG_ID);
         out.push(EFFECT_TRANSCRIPT_ENTRY_VERSION);
         ctl_put_i64(&mut out, self.sequence);
+        ctl_put_i64(&mut out, self.tick);
         ctl_put_u32(&mut out, self.direction);
         ctl_put_u32(&mut out, self.kind);
         ctl_put_i64(&mut out, self.event_id);
@@ -1732,6 +1744,7 @@ impl EffectTranscriptEntry {
         if ctl_read_u16(bytes, &mut off)? != EFFECT_TRANSCRIPT_ENTRY_MSG_ID { return Err(WireError::WrongMessage); }
         if ctl_read_u8(bytes, &mut off)? != EFFECT_TRANSCRIPT_ENTRY_VERSION { return Err(WireError::UnsupportedVersion); }
         let sequence = ctl_read_i64(bytes, &mut off)?;
+        let tick = ctl_read_i64(bytes, &mut off)?;
         let direction = ctl_read_u32(bytes, &mut off)?;
         let kind = ctl_read_u32(bytes, &mut off)?;
         let event_id = ctl_read_i64(bytes, &mut off)?;
@@ -1741,6 +1754,7 @@ impl EffectTranscriptEntry {
         if off != bytes.len() { return Err(WireError::TrailingBytes); }
         Ok(Self {
             sequence,
+            tick,
             direction,
             kind,
             event_id,
@@ -1753,7 +1767,7 @@ impl EffectTranscriptEntry {
 
 // Native embedder ABI constants.
 pub const MC_HOST_ABI_MAJOR: u16 = 1;
-pub const MC_HOST_ABI_MINOR: u16 = 3;
+pub const MC_HOST_ABI_MINOR: u16 = 4;
 pub const MC_HOST_LAYOUT_HEADER_SIZE: usize = 8;
 pub const MC_HOST_LAYOUT_HEADER_ALIGN: usize = 4;
 pub const MC_HOST_LAYOUT_HEADER_SIZE_OFFSET: usize = 0;
@@ -1862,7 +1876,7 @@ pub const MC_HOST_LAYOUT_DRIVE_OPTIONS_STOP_MASK_OFFSET: usize = 16;
 pub const MC_HOST_LAYOUT_DRIVE_OPTIONS_WALL_MS_OFFSET: usize = 24;
 pub const MC_HOST_LAYOUT_DRIVE_OPTIONS_MONOTONIC_MS_OFFSET: usize = 32;
 pub const MC_HOST_LAYOUT_DRIVE_OPTIONS_ENTROPY_SEED_OFFSET: usize = 40;
-pub const MC_HOST_LAYOUT_VM_STATUS_SIZE: usize = 72;
+pub const MC_HOST_LAYOUT_VM_STATUS_SIZE: usize = 80;
 pub const MC_HOST_LAYOUT_VM_STATUS_ALIGN: usize = 8;
 pub const MC_HOST_LAYOUT_VM_STATUS_HEADER_OFFSET: usize = 0;
 pub const MC_HOST_LAYOUT_VM_STATUS_STATE_OFFSET: usize = 8;
@@ -1877,7 +1891,8 @@ pub const MC_HOST_LAYOUT_VM_STATUS_PENDING_COMMITS_OFFSET: usize = 52;
 pub const MC_HOST_LAYOUT_VM_STATUS_WORKERS_OFFSET: usize = 56;
 pub const MC_HOST_LAYOUT_VM_STATUS_ACTIVE_EFFECTS_OFFSET: usize = 60;
 pub const MC_HOST_LAYOUT_VM_STATUS_MONOTONIC_MS_OFFSET: usize = 64;
-pub const MC_HOST_LAYOUT_DRIVE_RESULT_SIZE: usize = 88;
+pub const MC_HOST_LAYOUT_VM_STATUS_TICKS_OFFSET: usize = 72;
+pub const MC_HOST_LAYOUT_DRIVE_RESULT_SIZE: usize = 96;
 pub const MC_HOST_LAYOUT_DRIVE_RESULT_ALIGN: usize = 8;
 pub const MC_HOST_LAYOUT_DRIVE_RESULT_HEADER_OFFSET: usize = 0;
 pub const MC_HOST_LAYOUT_DRIVE_RESULT_TICKS_OFFSET: usize = 8;
@@ -2007,7 +2022,7 @@ pub const MC_HOST_LAYOUT_EFFECT_STATS_REFUSED_PERSIST_OFFSET: usize = 48;
 pub const MC_HOST_LAYOUT_EFFECT_STATS_REFUSED_HTTP_OFFSET: usize = 56;
 pub const MC_HOST_LAYOUT_EFFECT_STATS_REFUSED_WS_OFFSET: usize = 64;
 pub const MC_HOST_LAYOUT_EFFECT_STATS_REFUSED_APPROVAL_OFFSET: usize = 72;
-pub const MC_HOST_LAYOUT_EFFECT_API_SIZE: usize = 136;
+pub const MC_HOST_LAYOUT_EFFECT_API_SIZE: usize = 144;
 pub const MC_HOST_LAYOUT_EFFECT_API_ALIGN: usize = 8;
 pub const MC_HOST_LAYOUT_EFFECT_API_HEADER_OFFSET: usize = 0;
 pub const MC_HOST_LAYOUT_EFFECT_API_NEXT_OFFSET: usize = 8;
@@ -2026,3 +2041,4 @@ pub const MC_HOST_LAYOUT_EFFECT_API_CANCEL_OFFSET: usize = 104;
 pub const MC_HOST_LAYOUT_EFFECT_API_STATS_OFFSET: usize = 112;
 pub const MC_HOST_LAYOUT_EFFECT_API_TRANSCRIPT_NEXT_OFFSET: usize = 120;
 pub const MC_HOST_LAYOUT_EFFECT_API_TRANSCRIPT_ACK_OFFSET: usize = 128;
+pub const MC_HOST_LAYOUT_EFFECT_API_TRANSCRIPT_REPLAY_OFFSET: usize = 136;
