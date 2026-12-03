@@ -11,7 +11,18 @@ defmodule AgentOS.Sidecars.Instance do
 
   @cleanup_timeout 30_000
   @inspect_timeout 2_000
-  @states [:allocating, :starting, :ready, :suspended, :failed, :closing, :closed, :detached]
+  @states [
+    :allocating,
+    :starting,
+    :ready,
+    :suspending,
+    :suspended,
+    :resuming,
+    :failed,
+    :closing,
+    :closed,
+    :detached
+  ]
 
   def start_link(opts) do
     vm_id = Keyword.fetch!(opts, :vm_id)
@@ -31,6 +42,13 @@ defmodule AgentOS.Sidecars.Instance do
   def end_fork(server), do: GenServer.call(server, :end_fork)
   def renew(server, expires_at_ms), do: GenServer.call(server, {:renew, expires_at_ms})
   def close(server), do: GenServer.call(server, :close, 65_000)
+  def suspend(server), do: GenServer.call(server, :suspend, 65_000)
+  def resume(server), do: GenServer.call(server, :resume, 65_000)
+
+  def acquire_lease(server, holder, ttl_ms),
+    do: GenServer.call(server, {:acquire_lease, holder, ttl_ms})
+
+  def release_lease(server, holder), do: GenServer.call(server, {:release_lease, holder})
 
   @impl true
   def init(opts) do
@@ -78,6 +96,7 @@ defmodule AgentOS.Sidecars.Instance do
                  lease_timer: lease_timer,
                  accepting: true,
                  calls: %{},
+                 leases: %{},
                  owner_ref: owner_ref,
                  fork_waiters: [],
                  deleted: false,
@@ -157,6 +176,10 @@ defmodule AgentOS.Sidecars.Instance do
           :ok ->
             Process.cancel_timer(state.lease_timer)
 
+            # A suspended instance stays suspended until it is resumed, whatever the provider
+            # reports about the machine underneath.
+            provider_state = if state.state == :suspended, do: :suspended, else: provider_state
+
             {:reply, :ok,
              %{
                state
@@ -176,6 +199,56 @@ defmodule AgentOS.Sidecars.Instance do
 
   def handle_call({:renew, _expires_at_ms}, _from, state),
     do: {:reply, {:error, :sidecar_invalid_request}, state}
+
+  def handle_call(:suspend, _from, %{state: :suspended} = state), do: {:reply, :ok, state}
+
+  def handle_call(:suspend, _from, state) do
+    cond do
+      not state.accepting -> {:reply, {:error, :sidecar_closing}, state}
+      state.state != :ready -> {:reply, {:error, :sidecar_not_ready}, state}
+      not can_suspend?(state) -> {:reply, {:error, :sidecar_unsupported}, state}
+      map_size(state.calls) != 0 -> {:reply, {:error, :sidecar_in_use}, state}
+      map_size(state.leases) != 0 -> {:reply, {:error, :sidecar_leased}, state}
+      true -> lifecycle(state, :suspend, :suspended)
+    end
+  end
+
+  def handle_call(:resume, _from, %{state: :ready} = state), do: {:reply, :ok, state}
+
+  def handle_call(:resume, _from, state) do
+    cond do
+      not state.accepting -> {:reply, {:error, :sidecar_closing}, state}
+      state.state != :suspended -> {:reply, {:error, :sidecar_not_ready}, state}
+      true -> lifecycle(state, :resume, :ready)
+    end
+  end
+
+  def handle_call({:acquire_lease, holder, ttl_ms}, _from, state) do
+    cond do
+      not state.accepting ->
+        {:reply, {:error, :sidecar_closing}, state}
+
+      state.state != :ready ->
+        {:reply, {:error, :sidecar_not_ready}, state}
+
+      not Map.has_key?(state.leases, holder) and
+          map_size(state.leases) >= Sidecar.sidecar_max_activity_leases() ->
+        {:reply, {:error, :sidecar_limit}, state}
+
+      true ->
+        state = drop_lease(state, holder)
+        expires_at_ms = System.system_time(:millisecond) + ttl_ms
+
+        timer =
+          Process.send_after(self(), {:activity_lease_expired, holder, expires_at_ms}, ttl_ms)
+
+        leases = Map.put(state.leases, holder, %{expires_at_ms: expires_at_ms, timer: timer})
+        {:reply, {:ok, expires_at_ms}, %{state | leases: leases}}
+    end
+  end
+
+  def handle_call({:release_lease, holder}, _from, state),
+    do: {:reply, :ok, drop_lease(state, holder)}
 
   def handle_call(:close, _from, state) do
     next = cancel_all(%{state | accepting: false, state: :closing})
@@ -233,6 +306,13 @@ defmodule AgentOS.Sidecars.Instance do
   end
 
   def handle_info({:lease_expired, _stale}, state), do: {:noreply, state}
+
+  def handle_info({:activity_lease_expired, holder, expires_at_ms}, state) do
+    case state.leases[holder] do
+      %{expires_at_ms: ^expires_at_ms} -> {:noreply, drop_lease(state, holder)}
+      _renewed_or_released -> {:noreply, state}
+    end
+  end
 
   @impl true
   def terminate(_reason, %{deleted: false} = state) do
@@ -383,6 +463,39 @@ defmodule AgentOS.Sidecars.Instance do
     end)
   end
 
+  defp can_suspend?(state) do
+    Map.get(state.context, :suspend, false) and
+      function_exported?(state.provider, :suspend, 3) and
+      function_exported?(state.provider, :resume, 3)
+  end
+
+  # The provider is asked from a task so a stuck provider cannot hold this process. When it
+  # refuses, the machine is as it was; when it fails any other way, nobody knows what it is.
+  defp lifecycle(state, callback, reached) do
+    result =
+      provider_call(@cleanup_timeout, fn ->
+        apply(state.provider, callback, [state.context, state.provider_ref, state.provider_opts])
+      end)
+
+    case result do
+      :ok -> {:reply, :ok, %{state | state: reached}}
+      {:error, :sidecar_unsupported} = error -> {:reply, error, state}
+      {:error, _reason} = error -> {:reply, error, %{state | state: :failed}}
+      other -> {:reply, {:error, {:invalid_provider_result, other}}, %{state | state: :failed}}
+    end
+  end
+
+  defp drop_lease(state, holder) do
+    case Map.pop(state.leases, holder) do
+      {nil, _leases} ->
+        state
+
+      {lease, leases} ->
+        Process.cancel_timer(lease.timer)
+        %{state | leases: leases}
+    end
+  end
+
   defp provider_call(timeout, fun) do
     task =
       Task.Supervisor.async_nolink(AgentOS.SidecarTaskSupervisor, fun)
@@ -409,7 +522,8 @@ defmodule AgentOS.Sidecars.Instance do
       state: state.state,
       created_at_ms: state.created_at_ms,
       expires_at_ms: state.expires_at_ms,
-      metadata: state.metadata
+      metadata: state.metadata,
+      leases: map_size(state.leases)
     }
   end
 

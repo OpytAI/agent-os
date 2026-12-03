@@ -434,7 +434,13 @@ function sessionFromInstance(instance: SidecarInstance): BrowserSession {
   return {
     id: instance.id,
     grant: instance.grant,
-    status: instance.state === "allocating" ? "starting" : instance.state,
+    // A browser is on its way to ready, or on its way to suspended.
+    status:
+      instance.state === "allocating" || instance.state === "resuming"
+        ? "starting"
+        : instance.state === "suspending"
+          ? "suspended"
+          : instance.state,
     createdAt: new Date(instance.createdAtMs).toISOString(),
     expiresAt: new Date(instance.expiresAtMs).toISOString(),
     headless: metadata.headless,

@@ -25,6 +25,8 @@ constant "SIDECAR_MIN_LEASE_TTL_MS" value=100
 constant "SIDECAR_MAX_LEASE_TTL_MS" value=300000
 constant "SIDECAR_MIN_RENEW_MS" value=10
 constant "SIDECAR_MAX_RENEW_MS" value=30000
+constant "SIDECAR_MAX_HOLDER_BYTES" value=128
+constant "SIDECAR_MAX_ACTIVITY_LEASES" value=16
 string-constant "SIDECAR_HOST_BINDING" value="mc.sidecar"
 
 // Stable result and warning codes. Consumers may use native enums/atoms internally, but every value
@@ -39,6 +41,7 @@ string-constant "SIDECAR_ERROR_HOST_MISSING" value="sidecar_host_missing"
 string-constant "SIDECAR_ERROR_IDEMPOTENCY_CONFLICT" value="sidecar_idempotency_conflict"
 string-constant "SIDECAR_ERROR_IN_USE" value="sidecar_in_use"
 string-constant "SIDECAR_ERROR_INVALID_REQUEST" value="sidecar_invalid_request"
+string-constant "SIDECAR_ERROR_LEASED" value="sidecar_leased"
 string-constant "SIDECAR_ERROR_LIMIT" value="sidecar_limit"
 string-constant "SIDECAR_ERROR_NOT_FOUND" value="sidecar_not_found"
 string-constant "SIDECAR_ERROR_NOT_READY" value="sidecar_not_ready"
@@ -48,6 +51,7 @@ string-constant "SIDECAR_ERROR_SCOPE_MISSING" value="sidecar_scope_missing"
 string-constant "SIDECAR_ERROR_STALE_GENERATION" value="sidecar_stale_generation"
 string-constant "SIDECAR_ERROR_TIMEOUT" value="timeout"
 string-constant "SIDECAR_ERROR_UNAVAILABLE" value="sidecar_unavailable"
+string-constant "SIDECAR_ERROR_UNSUPPORTED" value="sidecar_unsupported"
 string-constant "SIDECAR_ERROR_UNSUPPORTED_FORK_POLICY" value="sidecar_unsupported_fork_policy"
 string-constant "SIDECAR_WARNING_FORK_OMITTED" value="sidecar_fork_omitted"
 
@@ -60,6 +64,13 @@ constant "SIDECAR_STATE_FAILED" value=5
 constant "SIDECAR_STATE_CLOSING" value=6
 constant "SIDECAR_STATE_CLOSED" value=7
 constant "SIDECAR_STATE_DETACHED" value=8
+constant "SIDECAR_STATE_SUSPENDING" value=9
+constant "SIDECAR_STATE_RESUMING" value=10
+// How long an instance's state is meant to last. An ephemeral instance is gone when its VM scope
+// closes or its provider restarts. A durable instance keeps its disk and can be stopped and started
+// again; a provider that cannot keep that promise does not advertise it.
+constant "SIDECAR_DURABILITY_EPHEMERAL" value=1
+constant "SIDECAR_DURABILITY_DURABLE" value=2
 constant "SIDECAR_FORK_OMIT" value=1
 constant "SIDECAR_FORK_CLONE" value=2
 
@@ -80,6 +91,8 @@ message "SidecarGrant" id=3 version=1 {
   field "max_instances" type="u32"
   field "fork_policy" type="u32"
   field "config" type="bytes"
+  field "durability" type="u32" opt=1
+  field "suspend" type="bool" opt=1
 }
 
 message "SidecarCapability" id=4 version=1 {
@@ -89,6 +102,8 @@ message "SidecarCapability" id=4 version=1 {
   field "placements" type="SidecarStrings"
   field "fork_policy" type="u32"
   field "max_instances_per_vm" type="u32"
+  field "durable" type="bool" opt=1
+  field "suspend" type="bool" opt=1
 }
 
 message "SidecarInstance" id=5 version=1 {
@@ -163,4 +178,42 @@ message "SidecarGet" id=13 version=1 {
 message "SidecarList" id=14 version=1 {
   field "grant" type="str"
   field "kind" type="str"
+}
+
+// Suspend stops a ready instance and keeps its state; resume brings the same instance back under
+// the same id and generation. Both need a grant that allows suspension and a provider that can do
+// it; otherwise the answer is SIDECAR_ERROR_UNSUPPORTED. Suspension is refused while a call is in
+// flight (SIDECAR_ERROR_IN_USE) or an activity lease is held (SIDECAR_ERROR_LEASED).
+message "SidecarSuspend" id=15 version=1 {
+  field "id" type="str"
+  field "generation" type="u32"
+  field "grant" type="str"
+  field "kind" type="str"
+}
+
+message "SidecarResume" id=16 version=1 {
+  field "id" type="str"
+  field "generation" type="u32"
+  field "grant" type="str"
+  field "kind" type="str"
+}
+
+// An activity lease says somebody is using the instance between calls: a person watching it, or
+// a run that will call again. It expires by itself after `ttl_ms`; acquiring it again under the
+// same holder extends it.
+message "SidecarLeaseAcquire" id=17 version=1 {
+  field "id" type="str"
+  field "generation" type="u32"
+  field "grant" type="str"
+  field "kind" type="str"
+  field "holder" type="str"
+  field "ttl_ms" type="i64"
+}
+
+message "SidecarLeaseRelease" id=18 version=1 {
+  field "id" type="str"
+  field "generation" type="u32"
+  field "grant" type="str"
+  field "kind" type="str"
+  field "holder" type="str"
 }

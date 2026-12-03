@@ -229,6 +229,8 @@ defmodule AgentOS.Sidecars.Egress do
   defp state_number(:closing), do: Sidecar.sidecar_state_closing()
   defp state_number(:closed), do: Sidecar.sidecar_state_closed()
   defp state_number(:detached), do: Sidecar.sidecar_state_detached()
+  defp state_number(:suspending), do: Sidecar.sidecar_state_suspending()
+  defp state_number(:resuming), do: Sidecar.sidecar_state_resuming()
 
   defp encode_error(reason) do
     {code, message, retryable} = stable_error(reason)
@@ -249,6 +251,7 @@ defmodule AgentOS.Sidecars.Egress do
     sidecar_idempotency_conflict: {:sidecar_error_idempotency_conflict, false},
     sidecar_in_use: {:sidecar_error_in_use, false},
     sidecar_invalid_request: {:sidecar_error_invalid_request, false},
+    sidecar_leased: {:sidecar_error_leased, true},
     sidecar_limit: {:sidecar_error_limit, false},
     sidecar_not_found: {:sidecar_error_not_found, false},
     sidecar_not_ready: {:sidecar_error_not_ready, false},
@@ -257,6 +260,7 @@ defmodule AgentOS.Sidecars.Egress do
     sidecar_scope_missing: {:sidecar_error_scope_missing, false},
     sidecar_stale_generation: {:sidecar_error_stale_generation, false},
     sidecar_unavailable: {:sidecar_error_unavailable, true},
+    sidecar_unsupported: {:sidecar_error_unsupported, false},
     sidecar_unsupported_fork_policy: {:sidecar_error_unsupported_fork_policy, false},
     cancelled: {:sidecar_error_cancelled, false},
     timeout: {:sidecar_error_timeout, true}

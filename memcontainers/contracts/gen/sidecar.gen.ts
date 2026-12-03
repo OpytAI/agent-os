@@ -22,6 +22,8 @@ export const SIDECAR_MIN_LEASE_TTL_MS = 100 as const;
 export const SIDECAR_MAX_LEASE_TTL_MS = 300000 as const;
 export const SIDECAR_MIN_RENEW_MS = 10 as const;
 export const SIDECAR_MAX_RENEW_MS = 30000 as const;
+export const SIDECAR_MAX_HOLDER_BYTES = 128 as const;
+export const SIDECAR_MAX_ACTIVITY_LEASES = 16 as const;
 export const SIDECAR_HOST_BINDING = "mc.sidecar" as const;
 export const SIDECAR_ERROR_CANCELLED = "cancelled" as const;
 export const SIDECAR_ERROR_CLOSING = "sidecar_closing" as const;
@@ -33,6 +35,7 @@ export const SIDECAR_ERROR_HOST_MISSING = "sidecar_host_missing" as const;
 export const SIDECAR_ERROR_IDEMPOTENCY_CONFLICT = "sidecar_idempotency_conflict" as const;
 export const SIDECAR_ERROR_IN_USE = "sidecar_in_use" as const;
 export const SIDECAR_ERROR_INVALID_REQUEST = "sidecar_invalid_request" as const;
+export const SIDECAR_ERROR_LEASED = "sidecar_leased" as const;
 export const SIDECAR_ERROR_LIMIT = "sidecar_limit" as const;
 export const SIDECAR_ERROR_NOT_FOUND = "sidecar_not_found" as const;
 export const SIDECAR_ERROR_NOT_READY = "sidecar_not_ready" as const;
@@ -42,6 +45,7 @@ export const SIDECAR_ERROR_SCOPE_MISSING = "sidecar_scope_missing" as const;
 export const SIDECAR_ERROR_STALE_GENERATION = "sidecar_stale_generation" as const;
 export const SIDECAR_ERROR_TIMEOUT = "timeout" as const;
 export const SIDECAR_ERROR_UNAVAILABLE = "sidecar_unavailable" as const;
+export const SIDECAR_ERROR_UNSUPPORTED = "sidecar_unsupported" as const;
 export const SIDECAR_ERROR_UNSUPPORTED_FORK_POLICY = "sidecar_unsupported_fork_policy" as const;
 export const SIDECAR_WARNING_FORK_OMITTED = "sidecar_fork_omitted" as const;
 export const SIDECAR_STATE_ALLOCATING = 1 as const;
@@ -52,6 +56,10 @@ export const SIDECAR_STATE_FAILED = 5 as const;
 export const SIDECAR_STATE_CLOSING = 6 as const;
 export const SIDECAR_STATE_CLOSED = 7 as const;
 export const SIDECAR_STATE_DETACHED = 8 as const;
+export const SIDECAR_STATE_SUSPENDING = 9 as const;
+export const SIDECAR_STATE_RESUMING = 10 as const;
+export const SIDECAR_DURABILITY_EPHEMERAL = 1 as const;
+export const SIDECAR_DURABILITY_DURABLE = 2 as const;
 export const SIDECAR_FORK_OMIT = 1 as const;
 export const SIDECAR_FORK_CLONE = 2 as const;
 
@@ -139,6 +147,8 @@ export interface SidecarGrant {
   max_instances: number;
   fork_policy: number;
   config: Uint8Array;
+  durability?: number | null;
+  suspend?: boolean | null;
 }
 export const SIDECAR_GRANT_MSG_ID = 3;
 export const SIDECAR_GRANT_VERSION = 1;
@@ -154,6 +164,18 @@ export function encodeSidecarGrant(msg: SidecarGrant): Uint8Array {
   ctlPutU32(out, msg.max_instances);
   ctlPutU32(out, msg.fork_policy);
   ctlPutBytes(out, msg.config);
+  if (msg.durability === undefined || msg.durability === null) {
+    ctlPutU8(out, 0);
+  } else {
+    ctlPutU8(out, 1);
+  ctlPutU32(out, msg.durability);
+  }
+  if (msg.suspend === undefined || msg.suspend === null) {
+    ctlPutU8(out, 0);
+  } else {
+    ctlPutU8(out, 1);
+  ctlPutBool(out, msg.suspend);
+  }
   return Uint8Array.from(out);
 }
 export function decodeSidecarGrant(bytes: Uint8Array): SidecarGrant {
@@ -168,6 +190,18 @@ export function decodeSidecarGrant(bytes: Uint8Array): SidecarGrant {
   const decoded_max_instances = ctlReadU32(wire);
   const decoded_fork_policy = ctlReadU32(wire);
   const decoded_config = ctlReadBytes(wire);
+  let decoded_durability: number | undefined;
+  switch (ctlReadU8(wire)) {
+    case 0: decoded_durability = undefined; break;
+    case 1: decoded_durability = ctlReadU32(wire); break;
+    default: throw new WireError("invalid optional presence");
+  }
+  let decoded_suspend: boolean | undefined;
+  switch (ctlReadU8(wire)) {
+    case 0: decoded_suspend = undefined; break;
+    case 1: decoded_suspend = ctlReadBool(wire); break;
+    default: throw new WireError("invalid optional presence");
+  }
   if (wire.off !== bytes.length) throw new WireError("trailing bytes");
   return {
     name: decoded_name,
@@ -178,6 +212,8 @@ export function decodeSidecarGrant(bytes: Uint8Array): SidecarGrant {
     max_instances: decoded_max_instances,
     fork_policy: decoded_fork_policy,
     config: decoded_config,
+    durability: decoded_durability,
+    suspend: decoded_suspend,
   };
 }
 
@@ -188,6 +224,8 @@ export interface SidecarCapability {
   placements: SidecarStrings;
   fork_policy: number;
   max_instances_per_vm: number;
+  durable?: boolean | null;
+  suspend?: boolean | null;
 }
 export const SIDECAR_CAPABILITY_MSG_ID = 4;
 export const SIDECAR_CAPABILITY_VERSION = 1;
@@ -201,6 +239,18 @@ export function encodeSidecarCapability(msg: SidecarCapability): Uint8Array {
   ctlPutBytes(out, encodeSidecarStrings(msg.placements));
   ctlPutU32(out, msg.fork_policy);
   ctlPutU32(out, msg.max_instances_per_vm);
+  if (msg.durable === undefined || msg.durable === null) {
+    ctlPutU8(out, 0);
+  } else {
+    ctlPutU8(out, 1);
+  ctlPutBool(out, msg.durable);
+  }
+  if (msg.suspend === undefined || msg.suspend === null) {
+    ctlPutU8(out, 0);
+  } else {
+    ctlPutU8(out, 1);
+  ctlPutBool(out, msg.suspend);
+  }
   return Uint8Array.from(out);
 }
 export function decodeSidecarCapability(bytes: Uint8Array): SidecarCapability {
@@ -213,6 +263,18 @@ export function decodeSidecarCapability(bytes: Uint8Array): SidecarCapability {
   const decoded_placements = decodeSidecarStrings(ctlReadBytes(wire));
   const decoded_fork_policy = ctlReadU32(wire);
   const decoded_max_instances_per_vm = ctlReadU32(wire);
+  let decoded_durable: boolean | undefined;
+  switch (ctlReadU8(wire)) {
+    case 0: decoded_durable = undefined; break;
+    case 1: decoded_durable = ctlReadBool(wire); break;
+    default: throw new WireError("invalid optional presence");
+  }
+  let decoded_suspend: boolean | undefined;
+  switch (ctlReadU8(wire)) {
+    case 0: decoded_suspend = undefined; break;
+    case 1: decoded_suspend = ctlReadBool(wire); break;
+    default: throw new WireError("invalid optional presence");
+  }
   if (wire.off !== bytes.length) throw new WireError("trailing bytes");
   return {
     kind: decoded_kind,
@@ -221,6 +283,8 @@ export function decodeSidecarCapability(bytes: Uint8Array): SidecarCapability {
     placements: decoded_placements,
     fork_policy: decoded_fork_policy,
     max_instances_per_vm: decoded_max_instances_per_vm,
+    durable: decoded_durable,
+    suspend: decoded_suspend,
   };
 }
 
@@ -647,5 +711,157 @@ export function decodeSidecarList(bytes: Uint8Array): SidecarList {
   return {
     grant: decoded_grant,
     kind: decoded_kind,
+  };
+}
+
+export interface SidecarSuspend {
+  id: string;
+  generation: number;
+  grant: string;
+  kind: string;
+}
+export const SIDECAR_SUSPEND_MSG_ID = 15;
+export const SIDECAR_SUSPEND_VERSION = 1;
+export function encodeSidecarSuspend(msg: SidecarSuspend): Uint8Array {
+  const out: number[] = [];
+  ctlPutU16(out, SIDECAR_SUSPEND_MSG_ID);
+  ctlPutU8(out, SIDECAR_SUSPEND_VERSION);
+  ctlPutStr(out, msg.id);
+  ctlPutU32(out, msg.generation);
+  ctlPutStr(out, msg.grant);
+  ctlPutStr(out, msg.kind);
+  return Uint8Array.from(out);
+}
+export function decodeSidecarSuspend(bytes: Uint8Array): SidecarSuspend {
+  const wire: CtlCursor = { bytes, off: 0 };
+  if (ctlReadU16(wire) !== SIDECAR_SUSPEND_MSG_ID) throw new WireError("wrong message id");
+  if (ctlReadU8(wire) !== SIDECAR_SUSPEND_VERSION) throw new WireError("unsupported message version");
+  const decoded_id = ctlReadStr(wire);
+  const decoded_generation = ctlReadU32(wire);
+  const decoded_grant = ctlReadStr(wire);
+  const decoded_kind = ctlReadStr(wire);
+  if (wire.off !== bytes.length) throw new WireError("trailing bytes");
+  return {
+    id: decoded_id,
+    generation: decoded_generation,
+    grant: decoded_grant,
+    kind: decoded_kind,
+  };
+}
+
+export interface SidecarResume {
+  id: string;
+  generation: number;
+  grant: string;
+  kind: string;
+}
+export const SIDECAR_RESUME_MSG_ID = 16;
+export const SIDECAR_RESUME_VERSION = 1;
+export function encodeSidecarResume(msg: SidecarResume): Uint8Array {
+  const out: number[] = [];
+  ctlPutU16(out, SIDECAR_RESUME_MSG_ID);
+  ctlPutU8(out, SIDECAR_RESUME_VERSION);
+  ctlPutStr(out, msg.id);
+  ctlPutU32(out, msg.generation);
+  ctlPutStr(out, msg.grant);
+  ctlPutStr(out, msg.kind);
+  return Uint8Array.from(out);
+}
+export function decodeSidecarResume(bytes: Uint8Array): SidecarResume {
+  const wire: CtlCursor = { bytes, off: 0 };
+  if (ctlReadU16(wire) !== SIDECAR_RESUME_MSG_ID) throw new WireError("wrong message id");
+  if (ctlReadU8(wire) !== SIDECAR_RESUME_VERSION) throw new WireError("unsupported message version");
+  const decoded_id = ctlReadStr(wire);
+  const decoded_generation = ctlReadU32(wire);
+  const decoded_grant = ctlReadStr(wire);
+  const decoded_kind = ctlReadStr(wire);
+  if (wire.off !== bytes.length) throw new WireError("trailing bytes");
+  return {
+    id: decoded_id,
+    generation: decoded_generation,
+    grant: decoded_grant,
+    kind: decoded_kind,
+  };
+}
+
+export interface SidecarLeaseAcquire {
+  id: string;
+  generation: number;
+  grant: string;
+  kind: string;
+  holder: string;
+  ttl_ms: number;
+}
+export const SIDECAR_LEASE_ACQUIRE_MSG_ID = 17;
+export const SIDECAR_LEASE_ACQUIRE_VERSION = 1;
+export function encodeSidecarLeaseAcquire(msg: SidecarLeaseAcquire): Uint8Array {
+  const out: number[] = [];
+  ctlPutU16(out, SIDECAR_LEASE_ACQUIRE_MSG_ID);
+  ctlPutU8(out, SIDECAR_LEASE_ACQUIRE_VERSION);
+  ctlPutStr(out, msg.id);
+  ctlPutU32(out, msg.generation);
+  ctlPutStr(out, msg.grant);
+  ctlPutStr(out, msg.kind);
+  ctlPutStr(out, msg.holder);
+  ctlPutI64(out, msg.ttl_ms);
+  return Uint8Array.from(out);
+}
+export function decodeSidecarLeaseAcquire(bytes: Uint8Array): SidecarLeaseAcquire {
+  const wire: CtlCursor = { bytes, off: 0 };
+  if (ctlReadU16(wire) !== SIDECAR_LEASE_ACQUIRE_MSG_ID) throw new WireError("wrong message id");
+  if (ctlReadU8(wire) !== SIDECAR_LEASE_ACQUIRE_VERSION) throw new WireError("unsupported message version");
+  const decoded_id = ctlReadStr(wire);
+  const decoded_generation = ctlReadU32(wire);
+  const decoded_grant = ctlReadStr(wire);
+  const decoded_kind = ctlReadStr(wire);
+  const decoded_holder = ctlReadStr(wire);
+  const decoded_ttl_ms = ctlReadI64(wire);
+  if (wire.off !== bytes.length) throw new WireError("trailing bytes");
+  return {
+    id: decoded_id,
+    generation: decoded_generation,
+    grant: decoded_grant,
+    kind: decoded_kind,
+    holder: decoded_holder,
+    ttl_ms: decoded_ttl_ms,
+  };
+}
+
+export interface SidecarLeaseRelease {
+  id: string;
+  generation: number;
+  grant: string;
+  kind: string;
+  holder: string;
+}
+export const SIDECAR_LEASE_RELEASE_MSG_ID = 18;
+export const SIDECAR_LEASE_RELEASE_VERSION = 1;
+export function encodeSidecarLeaseRelease(msg: SidecarLeaseRelease): Uint8Array {
+  const out: number[] = [];
+  ctlPutU16(out, SIDECAR_LEASE_RELEASE_MSG_ID);
+  ctlPutU8(out, SIDECAR_LEASE_RELEASE_VERSION);
+  ctlPutStr(out, msg.id);
+  ctlPutU32(out, msg.generation);
+  ctlPutStr(out, msg.grant);
+  ctlPutStr(out, msg.kind);
+  ctlPutStr(out, msg.holder);
+  return Uint8Array.from(out);
+}
+export function decodeSidecarLeaseRelease(bytes: Uint8Array): SidecarLeaseRelease {
+  const wire: CtlCursor = { bytes, off: 0 };
+  if (ctlReadU16(wire) !== SIDECAR_LEASE_RELEASE_MSG_ID) throw new WireError("wrong message id");
+  if (ctlReadU8(wire) !== SIDECAR_LEASE_RELEASE_VERSION) throw new WireError("unsupported message version");
+  const decoded_id = ctlReadStr(wire);
+  const decoded_generation = ctlReadU32(wire);
+  const decoded_grant = ctlReadStr(wire);
+  const decoded_kind = ctlReadStr(wire);
+  const decoded_holder = ctlReadStr(wire);
+  if (wire.off !== bytes.length) throw new WireError("trailing bytes");
+  return {
+    id: decoded_id,
+    generation: decoded_generation,
+    grant: decoded_grant,
+    kind: decoded_kind,
+    holder: decoded_holder,
   };
 }

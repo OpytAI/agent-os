@@ -1861,6 +1861,12 @@ components:
           type: integer
           format: int32
           x-agentos-source-field: "max_instances_per_vm"
+        "durable":
+          type: boolean
+          x-agentos-source-field: "durable"
+        "suspend":
+          type: boolean
+          x-agentos-source-field: "suspend"
     "SidecarGrantWire":
       type: object
       required:
@@ -1901,6 +1907,13 @@ components:
           type: string
           x-agentos-source-field: "config"
           x-agentos-encoding: "base64"
+        "durability":
+          type: integer
+          format: int32
+          x-agentos-source-field: "durability"
+        "suspend":
+          type: boolean
+          x-agentos-source-field: "suspend"
     "SidecarCreateWire":
       type: object
       required:

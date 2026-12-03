@@ -48,6 +48,10 @@ defmodule AgentOS.Contracts.Sidecar do
   def sidecar_min_renew_ms, do: @sidecar_min_renew_ms
   @sidecar_max_renew_ms 30000
   def sidecar_max_renew_ms, do: @sidecar_max_renew_ms
+  @sidecar_max_holder_bytes 128
+  def sidecar_max_holder_bytes, do: @sidecar_max_holder_bytes
+  @sidecar_max_activity_leases 16
+  def sidecar_max_activity_leases, do: @sidecar_max_activity_leases
   @sidecar_host_binding "mc.sidecar"
   def sidecar_host_binding, do: @sidecar_host_binding
   @sidecar_error_cancelled "cancelled"
@@ -70,6 +74,8 @@ defmodule AgentOS.Contracts.Sidecar do
   def sidecar_error_in_use, do: @sidecar_error_in_use
   @sidecar_error_invalid_request "sidecar_invalid_request"
   def sidecar_error_invalid_request, do: @sidecar_error_invalid_request
+  @sidecar_error_leased "sidecar_leased"
+  def sidecar_error_leased, do: @sidecar_error_leased
   @sidecar_error_limit "sidecar_limit"
   def sidecar_error_limit, do: @sidecar_error_limit
   @sidecar_error_not_found "sidecar_not_found"
@@ -88,6 +94,8 @@ defmodule AgentOS.Contracts.Sidecar do
   def sidecar_error_timeout, do: @sidecar_error_timeout
   @sidecar_error_unavailable "sidecar_unavailable"
   def sidecar_error_unavailable, do: @sidecar_error_unavailable
+  @sidecar_error_unsupported "sidecar_unsupported"
+  def sidecar_error_unsupported, do: @sidecar_error_unsupported
   @sidecar_error_unsupported_fork_policy "sidecar_unsupported_fork_policy"
   def sidecar_error_unsupported_fork_policy, do: @sidecar_error_unsupported_fork_policy
   @sidecar_warning_fork_omitted "sidecar_fork_omitted"
@@ -108,6 +116,14 @@ defmodule AgentOS.Contracts.Sidecar do
   def sidecar_state_closed, do: @sidecar_state_closed
   @sidecar_state_detached 8
   def sidecar_state_detached, do: @sidecar_state_detached
+  @sidecar_state_suspending 9
+  def sidecar_state_suspending, do: @sidecar_state_suspending
+  @sidecar_state_resuming 10
+  def sidecar_state_resuming, do: @sidecar_state_resuming
+  @sidecar_durability_ephemeral 1
+  def sidecar_durability_ephemeral, do: @sidecar_durability_ephemeral
+  @sidecar_durability_durable 2
+  def sidecar_durability_durable, do: @sidecar_durability_durable
   @sidecar_fork_omit 1
   def sidecar_fork_omit, do: @sidecar_fork_omit
   @sidecar_fork_clone 2
@@ -278,7 +294,15 @@ defmodule AgentOS.Contracts.Sidecar do
       put_bool(field!(msg, :guest)),
       put_u32(field!(msg, :max_instances)),
       put_u32(field!(msg, :fork_policy)),
-      put_bytes(field!(msg, :config))
+      put_bytes(field!(msg, :config)),
+      case field(msg, :durability) do
+        nil -> <<0>>
+        value -> [<<1>>, put_u32(value)]
+      end,
+      case field(msg, :suspend) do
+        nil -> <<0>>
+        value -> [<<1>>, put_bool(value)]
+      end
     ])
   end
 
@@ -292,6 +316,8 @@ defmodule AgentOS.Contracts.Sidecar do
          {:ok, max_instances, rest} <- read_u32(rest),
          {:ok, fork_policy, rest} <- read_u32(rest),
          {:ok, config, rest} <- read_bytes(rest),
+         {:ok, durability, rest} <- read_opt(rest, fn rest -> read_u32(rest) end),
+         {:ok, suspend, rest} <- read_opt(rest, fn rest -> read_bool(rest) end),
          :ok <- read_eof(rest) do
       {:ok, %{
         name: name,
@@ -302,6 +328,8 @@ defmodule AgentOS.Contracts.Sidecar do
         max_instances: max_instances,
         fork_policy: fork_policy,
         config: config,
+        durability: durability,
+        suspend: suspend,
       }}
     end
   end
@@ -322,7 +350,15 @@ defmodule AgentOS.Contracts.Sidecar do
       put_str(field!(msg, :contract_digest)),
       put_bytes(encode_sidecar_strings(field!(msg, :placements))),
       put_u32(field!(msg, :fork_policy)),
-      put_u32(field!(msg, :max_instances_per_vm))
+      put_u32(field!(msg, :max_instances_per_vm)),
+      case field(msg, :durable) do
+        nil -> <<0>>
+        value -> [<<1>>, put_bool(value)]
+      end,
+      case field(msg, :suspend) do
+        nil -> <<0>>
+        value -> [<<1>>, put_bool(value)]
+      end
     ])
   end
 
@@ -334,6 +370,8 @@ defmodule AgentOS.Contracts.Sidecar do
          {:ok, placements, rest} <- read_message(rest, &decode_sidecar_strings/1),
          {:ok, fork_policy, rest} <- read_u32(rest),
          {:ok, max_instances_per_vm, rest} <- read_u32(rest),
+         {:ok, durable, rest} <- read_opt(rest, fn rest -> read_bool(rest) end),
+         {:ok, suspend, rest} <- read_opt(rest, fn rest -> read_bool(rest) end),
          :ok <- read_eof(rest) do
       {:ok, %{
         kind: kind,
@@ -342,6 +380,8 @@ defmodule AgentOS.Contracts.Sidecar do
         placements: placements,
         fork_policy: fork_policy,
         max_instances_per_vm: max_instances_per_vm,
+        durable: durable,
+        suspend: suspend,
       }}
     end
   end
@@ -720,4 +760,149 @@ defmodule AgentOS.Contracts.Sidecar do
   def sidecar_list_version, do: @sidecar_list_version
 
   # SIDECAR_LIST
+  @sidecar_suspend_msg_id 15
+  @sidecar_suspend_version 1
+
+  def encode_sidecar_suspend(msg) when is_map(msg) do
+    IO.iodata_to_binary([
+      put_u16(@sidecar_suspend_msg_id),
+      put_u8(@sidecar_suspend_version),
+      put_str(field!(msg, :id)),
+      put_u32(field!(msg, :generation)),
+      put_str(field!(msg, :grant)),
+      put_str(field!(msg, :kind))
+    ])
+  end
+
+  def decode_sidecar_suspend(bytes) when is_binary(bytes) do
+    with {:ok, rest} <- read_header(bytes, @sidecar_suspend_msg_id, @sidecar_suspend_version),
+         {:ok, id, rest} <- read_str(rest),
+         {:ok, generation, rest} <- read_u32(rest),
+         {:ok, grant, rest} <- read_str(rest),
+         {:ok, kind, rest} <- read_str(rest),
+         :ok <- read_eof(rest) do
+      {:ok, %{
+        id: id,
+        generation: generation,
+        grant: grant,
+        kind: kind,
+      }}
+    end
+  end
+
+  def sidecar_suspend_msg_id, do: @sidecar_suspend_msg_id
+  def sidecar_suspend_version, do: @sidecar_suspend_version
+
+  # SIDECAR_SUSPEND
+  @sidecar_resume_msg_id 16
+  @sidecar_resume_version 1
+
+  def encode_sidecar_resume(msg) when is_map(msg) do
+    IO.iodata_to_binary([
+      put_u16(@sidecar_resume_msg_id),
+      put_u8(@sidecar_resume_version),
+      put_str(field!(msg, :id)),
+      put_u32(field!(msg, :generation)),
+      put_str(field!(msg, :grant)),
+      put_str(field!(msg, :kind))
+    ])
+  end
+
+  def decode_sidecar_resume(bytes) when is_binary(bytes) do
+    with {:ok, rest} <- read_header(bytes, @sidecar_resume_msg_id, @sidecar_resume_version),
+         {:ok, id, rest} <- read_str(rest),
+         {:ok, generation, rest} <- read_u32(rest),
+         {:ok, grant, rest} <- read_str(rest),
+         {:ok, kind, rest} <- read_str(rest),
+         :ok <- read_eof(rest) do
+      {:ok, %{
+        id: id,
+        generation: generation,
+        grant: grant,
+        kind: kind,
+      }}
+    end
+  end
+
+  def sidecar_resume_msg_id, do: @sidecar_resume_msg_id
+  def sidecar_resume_version, do: @sidecar_resume_version
+
+  # SIDECAR_RESUME
+  @sidecar_lease_acquire_msg_id 17
+  @sidecar_lease_acquire_version 1
+
+  def encode_sidecar_lease_acquire(msg) when is_map(msg) do
+    IO.iodata_to_binary([
+      put_u16(@sidecar_lease_acquire_msg_id),
+      put_u8(@sidecar_lease_acquire_version),
+      put_str(field!(msg, :id)),
+      put_u32(field!(msg, :generation)),
+      put_str(field!(msg, :grant)),
+      put_str(field!(msg, :kind)),
+      put_str(field!(msg, :holder)),
+      put_i64(field!(msg, :ttl_ms))
+    ])
+  end
+
+  def decode_sidecar_lease_acquire(bytes) when is_binary(bytes) do
+    with {:ok, rest} <- read_header(bytes, @sidecar_lease_acquire_msg_id, @sidecar_lease_acquire_version),
+         {:ok, id, rest} <- read_str(rest),
+         {:ok, generation, rest} <- read_u32(rest),
+         {:ok, grant, rest} <- read_str(rest),
+         {:ok, kind, rest} <- read_str(rest),
+         {:ok, holder, rest} <- read_str(rest),
+         {:ok, ttl_ms, rest} <- read_i64(rest),
+         :ok <- read_eof(rest) do
+      {:ok, %{
+        id: id,
+        generation: generation,
+        grant: grant,
+        kind: kind,
+        holder: holder,
+        ttl_ms: ttl_ms,
+      }}
+    end
+  end
+
+  def sidecar_lease_acquire_msg_id, do: @sidecar_lease_acquire_msg_id
+  def sidecar_lease_acquire_version, do: @sidecar_lease_acquire_version
+
+  # SIDECAR_LEASE_ACQUIRE
+  @sidecar_lease_release_msg_id 18
+  @sidecar_lease_release_version 1
+
+  def encode_sidecar_lease_release(msg) when is_map(msg) do
+    IO.iodata_to_binary([
+      put_u16(@sidecar_lease_release_msg_id),
+      put_u8(@sidecar_lease_release_version),
+      put_str(field!(msg, :id)),
+      put_u32(field!(msg, :generation)),
+      put_str(field!(msg, :grant)),
+      put_str(field!(msg, :kind)),
+      put_str(field!(msg, :holder))
+    ])
+  end
+
+  def decode_sidecar_lease_release(bytes) when is_binary(bytes) do
+    with {:ok, rest} <- read_header(bytes, @sidecar_lease_release_msg_id, @sidecar_lease_release_version),
+         {:ok, id, rest} <- read_str(rest),
+         {:ok, generation, rest} <- read_u32(rest),
+         {:ok, grant, rest} <- read_str(rest),
+         {:ok, kind, rest} <- read_str(rest),
+         {:ok, holder, rest} <- read_str(rest),
+         :ok <- read_eof(rest) do
+      {:ok, %{
+        id: id,
+        generation: generation,
+        grant: grant,
+        kind: kind,
+        holder: holder,
+      }}
+    end
+  end
+
+  def sidecar_lease_release_msg_id, do: @sidecar_lease_release_msg_id
+  def sidecar_lease_release_version, do: @sidecar_lease_release_version
+
+  # SIDECAR_LEASE_RELEASE
 end

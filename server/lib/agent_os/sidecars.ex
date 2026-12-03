@@ -95,6 +95,54 @@ defmodule AgentOS.Sidecars do
     end
   end
 
+  @doc "Stop a ready instance and keep its state. Needs a grant and a provider that allow it."
+  def suspend(vm_id, request, opts \\ []), do: lifecycle(vm_id, :suspend, request, opts)
+
+  @doc "Bring a suspended instance back under the same id and generation."
+  def resume(vm_id, request, opts \\ []), do: lifecycle(vm_id, :resume, request, opts)
+
+  @doc """
+  Say the instance is in use between calls. Answers `{:ok, expires_at_ms}`; acquiring again
+  under the same holder extends the lease. A leased instance is not suspended.
+  """
+  def acquire_lease(vm_id, request, opts \\ []) do
+    with {:ok, identity} <- normalize_identity(request),
+         {:ok, holder} <- normalize_holder(request),
+         ttl_ms = field(request, :ttl_ms, field(request, :ttlMs)),
+         true <-
+           (is_integer(ttl_ms) and
+              ttl_ms in Sidecar.sidecar_min_lease_ttl_ms()..Sidecar.sidecar_max_lease_ttl_ms()) ||
+             {:error, :sidecar_invalid_request} do
+      request = Map.merge(identity, %{holder: holder, ttl_ms: ttl_ms})
+      guest = Keyword.get(opts, :guest, false)
+      with_scope(vm_id, &Scope.lifecycle(&1, :acquire_lease, request, guest))
+    end
+  end
+
+  def release_lease(vm_id, request, opts \\ []) do
+    with {:ok, identity} <- normalize_identity(request),
+         {:ok, holder} <- normalize_holder(request) do
+      request = Map.put(identity, :holder, holder)
+      guest = Keyword.get(opts, :guest, false)
+      with_scope(vm_id, &Scope.lifecycle(&1, :release_lease, request, guest))
+    end
+  end
+
+  defp lifecycle(vm_id, action, request, opts) do
+    with {:ok, request} <- normalize_identity(request) do
+      guest = Keyword.get(opts, :guest, false)
+      with_scope(vm_id, &Scope.lifecycle(&1, action, request, guest))
+    end
+  end
+
+  defp normalize_holder(raw) do
+    holder = field(raw, :holder)
+
+    if identifier?(holder, Sidecar.sidecar_max_holder_bytes(), true),
+      do: {:ok, holder},
+      else: {:error, :sidecar_invalid_request}
+  end
+
   def begin_fork(vm_id), do: with_scope(vm_id, &Scope.begin_fork/1)
 
   def end_fork(vm_id), do: with_scope(vm_id, &Scope.end_fork/1)

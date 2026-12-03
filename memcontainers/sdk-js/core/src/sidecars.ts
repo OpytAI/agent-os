@@ -47,7 +47,9 @@ import {
   SIDECAR_STATE_FAILED,
   SIDECAR_STATE_READY,
   SIDECAR_STATE_STARTING,
+  SIDECAR_STATE_RESUMING,
   SIDECAR_STATE_SUSPENDED,
+  SIDECAR_STATE_SUSPENDING,
   SIDECAR_WARNING_BUFFER,
   SIDECAR_WARNING_FORK_OMITTED,
   decodeSidecarCreate,
@@ -116,7 +118,9 @@ export interface SidecarInstance {
     | "allocating"
     | "starting"
     | "ready"
+    | "suspending"
     | "suspended"
+    | "resuming"
     | "failed"
     | "closing"
     | "closed"
@@ -1461,7 +1465,9 @@ function validateInstance(instance: SidecarInstance, grant: string, kind: string
     "allocating",
     "starting",
     "ready",
+    "suspending",
     "suspended",
+    "resuming",
     "failed",
     "closing",
     "closed",
@@ -1521,7 +1527,9 @@ function instanceToContract(instance: SidecarInstance): {
     allocating: SIDECAR_STATE_ALLOCATING,
     starting: SIDECAR_STATE_STARTING,
     ready: SIDECAR_STATE_READY,
+    suspending: SIDECAR_STATE_SUSPENDING,
     suspended: SIDECAR_STATE_SUSPENDED,
+    resuming: SIDECAR_STATE_RESUMING,
     failed: SIDECAR_STATE_FAILED,
     closing: SIDECAR_STATE_CLOSING,
     closed: SIDECAR_STATE_CLOSED,
@@ -1703,7 +1711,9 @@ function instanceFromWire(value: unknown): SidecarInstance {
     [SIDECAR_STATE_ALLOCATING, "allocating"],
     [SIDECAR_STATE_STARTING, "starting"],
     [SIDECAR_STATE_READY, "ready"],
+    [SIDECAR_STATE_SUSPENDING, "suspending"],
     [SIDECAR_STATE_SUSPENDED, "suspended"],
+    [SIDECAR_STATE_RESUMING, "resuming"],
     [SIDECAR_STATE_FAILED, "failed"],
     [SIDECAR_STATE_CLOSING, "closing"],
     [SIDECAR_STATE_CLOSED, "closed"],

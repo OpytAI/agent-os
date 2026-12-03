@@ -41,6 +41,9 @@ defmodule AgentOS.Sidecars.Scope do
   def checkin(server, ticket), do: GenServer.cast(server, {:checkin, ticket})
   def delete(server, id), do: GenServer.call(server, {:delete, id}, 65_000)
 
+  def lifecycle(server, action, request, guest),
+    do: GenServer.call(server, {:lifecycle, action, request, guest}, 70_000)
+
   def delete_checked(server, request, guest),
     do: GenServer.call(server, {:delete_checked, request, guest}, 65_000)
 
@@ -143,7 +146,9 @@ defmodule AgentOS.Sidecars.Scope do
            kind: request.kind,
            version: grant.version,
            contract_digest: grant.contract_digest,
-           grant_config: grant.config
+           grant_config: grant.config,
+           durability: grant.durability,
+           suspend: grant.suspend
          },
          child <-
            {Instance,
@@ -293,6 +298,26 @@ defmodule AgentOS.Sidecars.Scope do
     end
   end
 
+  def handle_call({:lifecycle, action, request, guest}, _from, state) do
+    reply =
+      with true <- state.accepting || {:error, :sidecar_closing},
+           {:ok, grant} <- grant_for(state, request),
+           true <- not guest or grant.guest || {:error, :sidecar_permission_denied},
+           {:ok, item} <- instance_for(state, request.id),
+           :ok <- matches_instance(item, request) do
+        instance_call(fn ->
+          case action do
+            :suspend -> Instance.suspend(item.pid)
+            :resume -> Instance.resume(item.pid)
+            :acquire_lease -> Instance.acquire_lease(item.pid, request.holder, request.ttl_ms)
+            :release_lease -> Instance.release_lease(item.pid, request.holder)
+          end
+        end)
+      end
+
+    {:reply, reply, state}
+  end
+
   def handle_call(:begin_fork, {caller, _tag} = from, state) do
     cond do
       not state.accepting ->
@@ -427,7 +452,9 @@ defmodule AgentOS.Sidecars.Scope do
       guest: field(raw, :guest, false),
       max_instances: field(raw, :max_instances, field(raw, :maxInstances, 1)),
       fork: field(raw, :fork, Sidecar.sidecar_fork_omit()),
-      config: field(raw, :config, <<>>)
+      config: field(raw, :config, <<>>),
+      durability: field(raw, :durability, Sidecar.sidecar_durability_ephemeral()),
+      suspend: field(raw, :suspend, false)
     }
 
     with true <-
@@ -453,8 +480,15 @@ defmodule AgentOS.Sidecars.Scope do
            (is_binary(grant.config) and
               byte_size(grant.config) <= Sidecar.sidecar_max_request_bytes()) ||
              {:error, :sidecar_limit},
+         true <-
+           grant.durability in [
+             Sidecar.sidecar_durability_ephemeral(),
+             Sidecar.sidecar_durability_durable()
+           ] || {:error, :sidecar_invalid_request},
+         true <- is_boolean(grant.suspend) || {:error, :sidecar_invalid_request},
          {:ok, {_provider, _opts}} <- AgentOS.Sidecars.ProviderRegistry.lookup(grant.kind),
-         true <- capability_matches?(grant) || {:error, :sidecar_contract_mismatch} do
+         true <- capability_matches?(grant) || {:error, :sidecar_contract_mismatch},
+         true <- capability_keeps?(grant) || {:error, :sidecar_unsupported} do
       {:ok, grant}
     end
   end
@@ -467,6 +501,17 @@ defmodule AgentOS.Sidecars.Scope do
       capability.kind == grant.kind and capability.version == grant.version and
         capability.contract_digest == grant.contract_digest and capability.fork == :omit and
         grant.max_instances <= capability.max_instances_per_vm
+    end)
+  end
+
+  # A grant may ask only for what its kind's provider says it can do.
+  defp capability_keeps?(grant) do
+    AgentOS.Sidecars.ProviderRegistry.capabilities()
+    |> Enum.any?(fn capability ->
+      capability.kind == grant.kind and
+        (grant.durability == Sidecar.sidecar_durability_ephemeral() or
+           Map.get(capability, :durable, false)) and
+        (not grant.suspend or Map.get(capability, :suspend, false))
     end)
   end
 

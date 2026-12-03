@@ -517,9 +517,11 @@ fn page_json(page: &browser::BrowserPage) -> Result<Json, String> {
 
 fn state(value: u32) -> Result<&'static str, String> {
     match value {
-        sidecar::SIDECAR_STATE_ALLOCATING | sidecar::SIDECAR_STATE_STARTING => Ok("starting"),
+        sidecar::SIDECAR_STATE_ALLOCATING
+        | sidecar::SIDECAR_STATE_STARTING
+        | sidecar::SIDECAR_STATE_RESUMING => Ok("starting"),
         sidecar::SIDECAR_STATE_READY => Ok("ready"),
-        sidecar::SIDECAR_STATE_SUSPENDED => Ok("suspended"),
+        sidecar::SIDECAR_STATE_SUSPENDING | sidecar::SIDECAR_STATE_SUSPENDED => Ok("suspended"),
         sidecar::SIDECAR_STATE_FAILED => Ok("failed"),
         sidecar::SIDECAR_STATE_CLOSING => Ok("closing"),
         sidecar::SIDECAR_STATE_CLOSED => Ok("closed"),

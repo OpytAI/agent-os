@@ -13,7 +13,9 @@ defmodule AgentOS.Sidecars.Provider do
           kind: String.t(),
           version: pos_integer(),
           contract_digest: String.t(),
-          grant_config: binary()
+          grant_config: binary(),
+          durability: pos_integer(),
+          suspend: boolean()
         }
   @type provider_ref :: term()
 
@@ -28,5 +30,13 @@ defmodule AgentOS.Sidecars.Provider do
   @callback cancel(context(), provider_ref(), reference(), keyword()) :: :ok | {:error, term()}
   @callback reconcile(keyword()) :: :ok | {:error, term()}
 
-  @optional_callbacks cancel: 4, reconcile: 1
+  @doc """
+  Stop the instance and keep its state. Called only for a grant that allows suspension, with no
+  call in flight. A provider that advertises `suspend: true` in a capability implements both.
+  """
+  @callback suspend(context(), provider_ref(), keyword()) :: :ok | {:error, term()}
+  @doc "Bring a suspended instance back under the same provider reference."
+  @callback resume(context(), provider_ref(), keyword()) :: :ok | {:error, term()}
+
+  @optional_callbacks cancel: 4, reconcile: 1, suspend: 3, resume: 3
 end

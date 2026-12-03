@@ -18,6 +18,8 @@ export type SidecarGrant = {
   max_instances: number,
   fork_policy: number,
   config: string,
+  durability: number?,
+  suspend: boolean?,
 }
 
 export type SidecarCapability = {
@@ -27,6 +29,8 @@ export type SidecarCapability = {
   placements: SidecarStrings,
   fork_policy: number,
   max_instances_per_vm: number,
+  durable: boolean?,
+  suspend: boolean?,
 }
 
 export type SidecarInstance = {
@@ -101,6 +105,37 @@ export type SidecarGet = {
 export type SidecarList = {
   grant: string,
   kind: string,
+}
+
+export type SidecarSuspend = {
+  id: string,
+  generation: number,
+  grant: string,
+  kind: string,
+}
+
+export type SidecarResume = {
+  id: string,
+  generation: number,
+  grant: string,
+  kind: string,
+}
+
+export type SidecarLeaseAcquire = {
+  id: string,
+  generation: number,
+  grant: string,
+  kind: string,
+  holder: string,
+  ttl_ms: number,
+}
+
+export type SidecarLeaseRelease = {
+  id: string,
+  generation: number,
+  grant: string,
+  kind: string,
+  holder: string,
 }
 
 return {}

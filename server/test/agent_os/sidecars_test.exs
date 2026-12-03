@@ -238,6 +238,148 @@ defmodule AgentOS.SidecarsTest do
     assert :ok = Sidecars.close_vm(vm_id)
   end
 
+  defp keep_grant(overrides \\ %{}) do
+    Map.merge(
+      %{
+        kind: "test.keep",
+        version: 1,
+        contract_digest: "test-keep-v1",
+        guest: true,
+        max_instances: 1,
+        fork: Sidecar.sidecar_fork_omit(),
+        config: :erlang.term_to_binary(self()),
+        durability: Sidecar.sidecar_durability_durable(),
+        suspend: true
+      },
+      overrides
+    )
+  end
+
+  defp keep_instance(vm_id) do
+    assert {:ok, instance} =
+             Sidecars.create(vm_id, %{
+               grant: "keep",
+               kind: "test.keep",
+               body: <<>>,
+               idempotency_key: "create-keep",
+               timeout_ms: 1_000
+             })
+
+    %{id: instance.id, generation: instance.generation, grant: "keep", kind: "test.keep"}
+  end
+
+  test "a durable instance is suspended and resumed under the same identity" do
+    vm_id = id()
+    assert {:ok, _scope} = Sidecars.attach_vm(vm_id, self(), %{"keep" => keep_grant()})
+    identity = keep_instance(vm_id)
+    call = Map.merge(identity, %{operation: "echo", body: "hello", timeout_ms: 1_000})
+    durable = Sidecar.sidecar_durability_durable()
+
+    assert {:ok, "hello"} = Sidecars.invoke(vm_id, call)
+    assert :ok = Sidecars.suspend(vm_id, identity)
+    assert_receive {:suspended, ^durable, true}
+    assert {:ok, %{state: :suspended}} = Sidecars.retrieve_checked(vm_id, identity)
+    assert {:error, :sidecar_not_ready} = Sidecars.invoke(vm_id, call)
+    assert :ok = Sidecars.suspend(vm_id, identity)
+    refute_receive {:suspended, _durability, _suspend}, 50
+
+    assert :ok = Sidecars.resume(vm_id, identity)
+    assert_receive {:resumed, ^durable, true}
+
+    assert {:ok, %{state: :ready, id: id, generation: generation}} =
+             Sidecars.retrieve_checked(vm_id, identity)
+
+    assert {id, generation} == {identity.id, identity.generation}
+    assert {:ok, "hello"} = Sidecars.invoke(vm_id, call)
+
+    assert {:error, :sidecar_stale_generation} =
+             Sidecars.suspend(vm_id, %{identity | generation: identity.generation + 1})
+
+    assert :ok = Sidecars.close_vm(vm_id)
+  end
+
+  test "a lease renewal does not wake a suspended instance" do
+    vm_id = id()
+
+    assert {:ok, _scope} =
+             Sidecars.attach_vm(vm_id, self(), %{"keep" => keep_grant()},
+               lease_ttl_ms: 200,
+               renew_ms: 20
+             )
+
+    identity = keep_instance(vm_id)
+    assert :ok = Sidecars.suspend(vm_id, identity)
+    Process.sleep(120)
+    assert {:ok, %{state: :suspended}} = Sidecars.retrieve_checked(vm_id, identity)
+    assert :ok = Sidecars.close_vm(vm_id)
+  end
+
+  test "an activity lease holds an instance awake until it is released or runs out" do
+    vm_id = id()
+    assert {:ok, _scope} = Sidecars.attach_vm(vm_id, self(), %{"keep" => keep_grant()})
+    identity = keep_instance(vm_id)
+    viewer = Map.merge(identity, %{holder: "viewer.1", ttl_ms: 60_000})
+
+    assert {:ok, first} = Sidecars.acquire_lease(vm_id, viewer)
+    assert {:ok, second} = Sidecars.acquire_lease(vm_id, viewer)
+    assert second >= first
+    assert {:ok, %{leases: 1}} = Sidecars.retrieve_checked(vm_id, identity)
+    assert {:error, :sidecar_leased} = Sidecars.suspend(vm_id, identity)
+    assert :ok = Sidecars.release_lease(vm_id, viewer)
+    assert :ok = Sidecars.release_lease(vm_id, viewer)
+
+    minimum = Sidecar.sidecar_min_lease_ttl_ms()
+    assert {:ok, _expires} = Sidecars.acquire_lease(vm_id, %{viewer | ttl_ms: minimum})
+    Process.sleep(minimum + 100)
+    assert {:ok, %{leases: 0}} = Sidecars.retrieve_checked(vm_id, identity)
+    assert :ok = Sidecars.suspend(vm_id, identity)
+    assert {:error, :sidecar_not_ready} = Sidecars.acquire_lease(vm_id, viewer)
+
+    assert {:error, :sidecar_invalid_request} =
+             Sidecars.acquire_lease(vm_id, %{viewer | ttl_ms: 0})
+
+    assert {:error, :sidecar_invalid_request} =
+             Sidecars.acquire_lease(vm_id, %{viewer | holder: ""})
+
+    assert :ok = Sidecars.close_vm(vm_id)
+  end
+
+  test "suspension and durability are refused where the grant or the provider lacks them" do
+    vm_id = id()
+
+    # The kind's provider advertises neither.
+    assert {:error, :sidecar_unsupported} =
+             Sidecars.attach_vm(vm_id, self(), %{"echo" => Map.put(grant(), :suspend, true)})
+
+    assert {:error, :sidecar_unsupported} =
+             Sidecars.attach_vm(vm_id, self(), %{
+               "echo" => Map.put(grant(), :durability, Sidecar.sidecar_durability_durable())
+             })
+
+    assert {:error, :sidecar_invalid_request} =
+             Sidecars.attach_vm(vm_id, self(), %{"keep" => keep_grant(%{durability: 3})})
+
+    # The provider can, but the grant does not allow it.
+    assert {:ok, _scope} =
+             Sidecars.attach_vm(vm_id, self(), %{"keep" => keep_grant(%{suspend: false})})
+
+    identity = keep_instance(vm_id)
+    assert {:error, :sidecar_unsupported} = Sidecars.suspend(vm_id, identity)
+    assert {:ok, %{state: :ready}} = Sidecars.retrieve_checked(vm_id, identity)
+    assert :ok = Sidecars.close_vm(vm_id)
+
+    # The provider refuses this one: the instance stays as it was.
+    vm_id = id()
+
+    assert {:ok, _scope} =
+             Sidecars.attach_vm(vm_id, self(), %{"keep" => keep_grant(%{config: "refuse"})})
+
+    identity = keep_instance(vm_id)
+    assert {:error, :sidecar_unsupported} = Sidecars.suspend(vm_id, identity)
+    assert {:ok, %{state: :ready}} = Sidecars.retrieve_checked(vm_id, identity)
+    assert :ok = Sidecars.close_vm(vm_id)
+  end
+
   test "memory journal removes completed ids from its deterministic pending order" do
     assert {:ok, first} =
              AgentOS.Sidecars.Journal.Memory.append(%{

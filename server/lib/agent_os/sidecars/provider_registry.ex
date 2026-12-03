@@ -132,6 +132,12 @@ defmodule AgentOS.Sidecars.ProviderRegistry do
       raise ArgumentError, "#{inspect(provider)} returned invalid sidecar capabilities"
     end
 
+    if Enum.any?(capabilities, &Map.get(&1, :suspend, false)) and
+         not (function_exported?(provider, :suspend, 3) and
+                function_exported?(provider, :resume, 3)) do
+      raise ArgumentError, "#{inspect(provider)} advertises suspension it does not implement"
+    end
+
     {provider, provider_opts, capabilities}
   end
 
@@ -156,7 +162,9 @@ defmodule AgentOS.Sidecars.ProviderRegistry do
       Enum.all?(placements, &(&1 in [:local, :remote])) and
       length(placements) == length(Enum.uniq(placements)) and
       fork in [:omit, :clone] and
-      is_integer(maximum) and maximum in 1..Sidecar.sidecar_max_instances_per_vm()
+      is_integer(maximum) and maximum in 1..Sidecar.sidecar_max_instances_per_vm() and
+      is_boolean(Map.get(capability, :durable, false)) and
+      is_boolean(Map.get(capability, :suspend, false))
   end
 
   defp valid_capability?(_capability), do: false

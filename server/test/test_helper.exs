@@ -16,9 +16,32 @@ defmodule AgentOS.TestSidecarProvider do
         placements: [:local],
         fork: :omit,
         max_instances_per_vm: 2
+      },
+      %{
+        kind: "test.keep",
+        version: 1,
+        contract_digest: "test-keep-v1",
+        placements: [:local],
+        fork: :omit,
+        max_instances_per_vm: 2,
+        durable: true,
+        suspend: true
       }
     ]
   end
+
+  # The request body of a "test.keep" instance may name a process to tell about each transition.
+  def suspend(context, _ref, _opts), do: transition(context, :suspended)
+  def resume(context, _ref, _opts), do: transition(context, :resumed)
+
+  defp transition(%{grant_config: "refuse"}, _event), do: {:error, :sidecar_unsupported}
+
+  defp transition(%{grant_config: config} = context, event) when byte_size(config) > 0 do
+    send(:erlang.binary_to_term(config, [:safe]), {event, context.durability, context.suspend})
+    :ok
+  end
+
+  defp transition(_context, _event), do: :ok
 
   def create(_context, %{body: "oversized-metadata"}, _opts),
     do:

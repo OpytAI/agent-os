@@ -25,6 +25,8 @@ pub const SIDECAR_MIN_LEASE_TTL_MS: u32 = 100;
 pub const SIDECAR_MAX_LEASE_TTL_MS: u32 = 300000;
 pub const SIDECAR_MIN_RENEW_MS: u32 = 10;
 pub const SIDECAR_MAX_RENEW_MS: u32 = 30000;
+pub const SIDECAR_MAX_HOLDER_BYTES: u32 = 128;
+pub const SIDECAR_MAX_ACTIVITY_LEASES: u32 = 16;
 pub const SIDECAR_HOST_BINDING: &str = "mc.sidecar";
 pub const SIDECAR_ERROR_CANCELLED: &str = "cancelled";
 pub const SIDECAR_ERROR_CLOSING: &str = "sidecar_closing";
@@ -36,6 +38,7 @@ pub const SIDECAR_ERROR_HOST_MISSING: &str = "sidecar_host_missing";
 pub const SIDECAR_ERROR_IDEMPOTENCY_CONFLICT: &str = "sidecar_idempotency_conflict";
 pub const SIDECAR_ERROR_IN_USE: &str = "sidecar_in_use";
 pub const SIDECAR_ERROR_INVALID_REQUEST: &str = "sidecar_invalid_request";
+pub const SIDECAR_ERROR_LEASED: &str = "sidecar_leased";
 pub const SIDECAR_ERROR_LIMIT: &str = "sidecar_limit";
 pub const SIDECAR_ERROR_NOT_FOUND: &str = "sidecar_not_found";
 pub const SIDECAR_ERROR_NOT_READY: &str = "sidecar_not_ready";
@@ -45,6 +48,7 @@ pub const SIDECAR_ERROR_SCOPE_MISSING: &str = "sidecar_scope_missing";
 pub const SIDECAR_ERROR_STALE_GENERATION: &str = "sidecar_stale_generation";
 pub const SIDECAR_ERROR_TIMEOUT: &str = "timeout";
 pub const SIDECAR_ERROR_UNAVAILABLE: &str = "sidecar_unavailable";
+pub const SIDECAR_ERROR_UNSUPPORTED: &str = "sidecar_unsupported";
 pub const SIDECAR_ERROR_UNSUPPORTED_FORK_POLICY: &str = "sidecar_unsupported_fork_policy";
 pub const SIDECAR_WARNING_FORK_OMITTED: &str = "sidecar_fork_omitted";
 pub const SIDECAR_STATE_ALLOCATING: u32 = 1;
@@ -55,6 +59,10 @@ pub const SIDECAR_STATE_FAILED: u32 = 5;
 pub const SIDECAR_STATE_CLOSING: u32 = 6;
 pub const SIDECAR_STATE_CLOSED: u32 = 7;
 pub const SIDECAR_STATE_DETACHED: u32 = 8;
+pub const SIDECAR_STATE_SUSPENDING: u32 = 9;
+pub const SIDECAR_STATE_RESUMING: u32 = 10;
+pub const SIDECAR_DURABILITY_EPHEMERAL: u32 = 1;
+pub const SIDECAR_DURABILITY_DURABLE: u32 = 2;
 pub const SIDECAR_FORK_OMIT: u32 = 1;
 pub const SIDECAR_FORK_CLONE: u32 = 2;
 
@@ -154,6 +162,8 @@ pub struct SidecarGrant {
     pub max_instances: u32,
     pub fork_policy: u32,
     pub config: Vec<u8>,
+    pub durability: Option<u32>,
+    pub suspend: Option<bool>,
 }
 
 pub const SIDECAR_GRANT_MSG_ID: u16 = 3;
@@ -171,6 +181,20 @@ impl SidecarGrant {
         ctl_put_u32(&mut out, self.max_instances);
         ctl_put_u32(&mut out, self.fork_policy);
         ctl_put_bytes(&mut out, &self.config);
+        match &self.durability {
+            Some(v) => {
+                out.push(1);
+        ctl_put_u32(&mut out, *v);
+            }
+            None => out.push(0),
+        }
+        match &self.suspend {
+            Some(v) => {
+                out.push(1);
+        ctl_put_bool(&mut out, *v);
+            }
+            None => out.push(0),
+        }
         out
     }
 
@@ -186,6 +210,16 @@ impl SidecarGrant {
         let max_instances = ctl_read_u32(bytes, &mut off)?;
         let fork_policy = ctl_read_u32(bytes, &mut off)?;
         let config = ctl_read_bytes(bytes, &mut off)?;
+        let durability = match ctl_read_u8(bytes, &mut off)? {
+            0 => None,
+            1 => Some(ctl_read_u32(bytes, &mut off)?),
+            _ => return Err(WireError::InvalidPresence),
+        };
+        let suspend = match ctl_read_u8(bytes, &mut off)? {
+            0 => None,
+            1 => Some(ctl_read_bool(bytes, &mut off)?),
+            _ => return Err(WireError::InvalidPresence),
+        };
         if off != bytes.len() { return Err(WireError::TrailingBytes); }
         Ok(Self {
             name,
@@ -196,6 +230,8 @@ impl SidecarGrant {
             max_instances,
             fork_policy,
             config,
+            durability,
+            suspend,
         })
     }
 }
@@ -208,6 +244,8 @@ pub struct SidecarCapability {
     pub placements: SidecarStrings,
     pub fork_policy: u32,
     pub max_instances_per_vm: u32,
+    pub durable: Option<bool>,
+    pub suspend: Option<bool>,
 }
 
 pub const SIDECAR_CAPABILITY_MSG_ID: u16 = 4;
@@ -224,6 +262,20 @@ impl SidecarCapability {
         ctl_put_bytes(&mut out, &frame);
         ctl_put_u32(&mut out, self.fork_policy);
         ctl_put_u32(&mut out, self.max_instances_per_vm);
+        match &self.durable {
+            Some(v) => {
+                out.push(1);
+        ctl_put_bool(&mut out, *v);
+            }
+            None => out.push(0),
+        }
+        match &self.suspend {
+            Some(v) => {
+                out.push(1);
+        ctl_put_bool(&mut out, *v);
+            }
+            None => out.push(0),
+        }
         out
     }
 
@@ -237,6 +289,16 @@ impl SidecarCapability {
         let placements = SidecarStrings::decode(&ctl_read_bytes(bytes, &mut off)?)?;
         let fork_policy = ctl_read_u32(bytes, &mut off)?;
         let max_instances_per_vm = ctl_read_u32(bytes, &mut off)?;
+        let durable = match ctl_read_u8(bytes, &mut off)? {
+            0 => None,
+            1 => Some(ctl_read_bool(bytes, &mut off)?),
+            _ => return Err(WireError::InvalidPresence),
+        };
+        let suspend = match ctl_read_u8(bytes, &mut off)? {
+            0 => None,
+            1 => Some(ctl_read_bool(bytes, &mut off)?),
+            _ => return Err(WireError::InvalidPresence),
+        };
         if off != bytes.len() { return Err(WireError::TrailingBytes); }
         Ok(Self {
             kind,
@@ -245,6 +307,8 @@ impl SidecarCapability {
             placements,
             fork_policy,
             max_instances_per_vm,
+            durable,
+            suspend,
         })
     }
 }
@@ -722,6 +786,178 @@ impl SidecarList {
         Ok(Self {
             grant,
             kind,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SidecarSuspend {
+    pub id: String,
+    pub generation: u32,
+    pub grant: String,
+    pub kind: String,
+}
+
+pub const SIDECAR_SUSPEND_MSG_ID: u16 = 15;
+pub const SIDECAR_SUSPEND_VERSION: u8 = 1;
+impl SidecarSuspend {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        ctl_put_u16(&mut out, SIDECAR_SUSPEND_MSG_ID);
+        out.push(SIDECAR_SUSPEND_VERSION);
+        ctl_put_str(&mut out, &self.id);
+        ctl_put_u32(&mut out, self.generation);
+        ctl_put_str(&mut out, &self.grant);
+        ctl_put_str(&mut out, &self.kind);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        let mut off = 0usize;
+        if ctl_read_u16(bytes, &mut off)? != SIDECAR_SUSPEND_MSG_ID { return Err(WireError::WrongMessage); }
+        if ctl_read_u8(bytes, &mut off)? != SIDECAR_SUSPEND_VERSION { return Err(WireError::UnsupportedVersion); }
+        let id = ctl_read_str(bytes, &mut off)?;
+        let generation = ctl_read_u32(bytes, &mut off)?;
+        let grant = ctl_read_str(bytes, &mut off)?;
+        let kind = ctl_read_str(bytes, &mut off)?;
+        if off != bytes.len() { return Err(WireError::TrailingBytes); }
+        Ok(Self {
+            id,
+            generation,
+            grant,
+            kind,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SidecarResume {
+    pub id: String,
+    pub generation: u32,
+    pub grant: String,
+    pub kind: String,
+}
+
+pub const SIDECAR_RESUME_MSG_ID: u16 = 16;
+pub const SIDECAR_RESUME_VERSION: u8 = 1;
+impl SidecarResume {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        ctl_put_u16(&mut out, SIDECAR_RESUME_MSG_ID);
+        out.push(SIDECAR_RESUME_VERSION);
+        ctl_put_str(&mut out, &self.id);
+        ctl_put_u32(&mut out, self.generation);
+        ctl_put_str(&mut out, &self.grant);
+        ctl_put_str(&mut out, &self.kind);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        let mut off = 0usize;
+        if ctl_read_u16(bytes, &mut off)? != SIDECAR_RESUME_MSG_ID { return Err(WireError::WrongMessage); }
+        if ctl_read_u8(bytes, &mut off)? != SIDECAR_RESUME_VERSION { return Err(WireError::UnsupportedVersion); }
+        let id = ctl_read_str(bytes, &mut off)?;
+        let generation = ctl_read_u32(bytes, &mut off)?;
+        let grant = ctl_read_str(bytes, &mut off)?;
+        let kind = ctl_read_str(bytes, &mut off)?;
+        if off != bytes.len() { return Err(WireError::TrailingBytes); }
+        Ok(Self {
+            id,
+            generation,
+            grant,
+            kind,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SidecarLeaseAcquire {
+    pub id: String,
+    pub generation: u32,
+    pub grant: String,
+    pub kind: String,
+    pub holder: String,
+    pub ttl_ms: i64,
+}
+
+pub const SIDECAR_LEASE_ACQUIRE_MSG_ID: u16 = 17;
+pub const SIDECAR_LEASE_ACQUIRE_VERSION: u8 = 1;
+impl SidecarLeaseAcquire {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        ctl_put_u16(&mut out, SIDECAR_LEASE_ACQUIRE_MSG_ID);
+        out.push(SIDECAR_LEASE_ACQUIRE_VERSION);
+        ctl_put_str(&mut out, &self.id);
+        ctl_put_u32(&mut out, self.generation);
+        ctl_put_str(&mut out, &self.grant);
+        ctl_put_str(&mut out, &self.kind);
+        ctl_put_str(&mut out, &self.holder);
+        ctl_put_i64(&mut out, self.ttl_ms);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        let mut off = 0usize;
+        if ctl_read_u16(bytes, &mut off)? != SIDECAR_LEASE_ACQUIRE_MSG_ID { return Err(WireError::WrongMessage); }
+        if ctl_read_u8(bytes, &mut off)? != SIDECAR_LEASE_ACQUIRE_VERSION { return Err(WireError::UnsupportedVersion); }
+        let id = ctl_read_str(bytes, &mut off)?;
+        let generation = ctl_read_u32(bytes, &mut off)?;
+        let grant = ctl_read_str(bytes, &mut off)?;
+        let kind = ctl_read_str(bytes, &mut off)?;
+        let holder = ctl_read_str(bytes, &mut off)?;
+        let ttl_ms = ctl_read_i64(bytes, &mut off)?;
+        if off != bytes.len() { return Err(WireError::TrailingBytes); }
+        Ok(Self {
+            id,
+            generation,
+            grant,
+            kind,
+            holder,
+            ttl_ms,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SidecarLeaseRelease {
+    pub id: String,
+    pub generation: u32,
+    pub grant: String,
+    pub kind: String,
+    pub holder: String,
+}
+
+pub const SIDECAR_LEASE_RELEASE_MSG_ID: u16 = 18;
+pub const SIDECAR_LEASE_RELEASE_VERSION: u8 = 1;
+impl SidecarLeaseRelease {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        ctl_put_u16(&mut out, SIDECAR_LEASE_RELEASE_MSG_ID);
+        out.push(SIDECAR_LEASE_RELEASE_VERSION);
+        ctl_put_str(&mut out, &self.id);
+        ctl_put_u32(&mut out, self.generation);
+        ctl_put_str(&mut out, &self.grant);
+        ctl_put_str(&mut out, &self.kind);
+        ctl_put_str(&mut out, &self.holder);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        let mut off = 0usize;
+        if ctl_read_u16(bytes, &mut off)? != SIDECAR_LEASE_RELEASE_MSG_ID { return Err(WireError::WrongMessage); }
+        if ctl_read_u8(bytes, &mut off)? != SIDECAR_LEASE_RELEASE_VERSION { return Err(WireError::UnsupportedVersion); }
+        let id = ctl_read_str(bytes, &mut off)?;
+        let generation = ctl_read_u32(bytes, &mut off)?;
+        let grant = ctl_read_str(bytes, &mut off)?;
+        let kind = ctl_read_str(bytes, &mut off)?;
+        let holder = ctl_read_str(bytes, &mut off)?;
+        if off != bytes.len() { return Err(WireError::TrailingBytes); }
+        Ok(Self {
+            id,
+            generation,
+            grant,
+            kind,
+            holder,
         })
     }
 }

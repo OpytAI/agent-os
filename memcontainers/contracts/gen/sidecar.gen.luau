@@ -23,6 +23,8 @@ M.SIDECAR_MIN_LEASE_TTL_MS = 100
 M.SIDECAR_MAX_LEASE_TTL_MS = 300000
 M.SIDECAR_MIN_RENEW_MS = 10
 M.SIDECAR_MAX_RENEW_MS = 30000
+M.SIDECAR_MAX_HOLDER_BYTES = 128
+M.SIDECAR_MAX_ACTIVITY_LEASES = 16
 M.SIDECAR_HOST_BINDING = "mc.sidecar"
 M.SIDECAR_ERROR_CANCELLED = "cancelled"
 M.SIDECAR_ERROR_CLOSING = "sidecar_closing"
@@ -34,6 +36,7 @@ M.SIDECAR_ERROR_HOST_MISSING = "sidecar_host_missing"
 M.SIDECAR_ERROR_IDEMPOTENCY_CONFLICT = "sidecar_idempotency_conflict"
 M.SIDECAR_ERROR_IN_USE = "sidecar_in_use"
 M.SIDECAR_ERROR_INVALID_REQUEST = "sidecar_invalid_request"
+M.SIDECAR_ERROR_LEASED = "sidecar_leased"
 M.SIDECAR_ERROR_LIMIT = "sidecar_limit"
 M.SIDECAR_ERROR_NOT_FOUND = "sidecar_not_found"
 M.SIDECAR_ERROR_NOT_READY = "sidecar_not_ready"
@@ -43,6 +46,7 @@ M.SIDECAR_ERROR_SCOPE_MISSING = "sidecar_scope_missing"
 M.SIDECAR_ERROR_STALE_GENERATION = "sidecar_stale_generation"
 M.SIDECAR_ERROR_TIMEOUT = "timeout"
 M.SIDECAR_ERROR_UNAVAILABLE = "sidecar_unavailable"
+M.SIDECAR_ERROR_UNSUPPORTED = "sidecar_unsupported"
 M.SIDECAR_ERROR_UNSUPPORTED_FORK_POLICY = "sidecar_unsupported_fork_policy"
 M.SIDECAR_WARNING_FORK_OMITTED = "sidecar_fork_omitted"
 M.SIDECAR_STATE_ALLOCATING = 1
@@ -53,6 +57,10 @@ M.SIDECAR_STATE_FAILED = 5
 M.SIDECAR_STATE_CLOSING = 6
 M.SIDECAR_STATE_CLOSED = 7
 M.SIDECAR_STATE_DETACHED = 8
+M.SIDECAR_STATE_SUSPENDING = 9
+M.SIDECAR_STATE_RESUMING = 10
+M.SIDECAR_DURABILITY_EPHEMERAL = 1
+M.SIDECAR_DURABILITY_DURABLE = 2
 M.SIDECAR_FORK_OMIT = 1
 M.SIDECAR_FORK_CLONE = 2
 
@@ -183,7 +191,7 @@ end
 M.SIDECAR_GRANT_MSG_ID = 3
 M.SIDECAR_GRANT_VERSION = 1
 function M.encode_SidecarGrant(msg)
-  local out = { put_u16(M.SIDECAR_GRANT_MSG_ID), put_u8(M.SIDECAR_GRANT_VERSION), put_bytes(msg.name), put_bytes(msg.kind), put_u32(msg.version), put_bytes(msg.contract_digest), put_bool(msg.guest), put_u32(msg.max_instances), put_u32(msg.fork_policy), put_bytes(msg.config) }
+  local out = { put_u16(M.SIDECAR_GRANT_MSG_ID), put_u8(M.SIDECAR_GRANT_VERSION), put_bytes(msg.name), put_bytes(msg.kind), put_u32(msg.version), put_bytes(msg.contract_digest), put_bool(msg.guest), put_u32(msg.max_instances), put_u32(msg.fork_policy), put_bytes(msg.config), msg.durability == nil and put_u8(0) or (put_u8(1) .. put_u32(msg.durability)), msg.suspend == nil and put_u8(0) or (put_u8(1) .. put_bool(msg.suspend)) }
   return table.concat(out)
 end
 function M.decode_SidecarGrant(bytes)
@@ -197,6 +205,10 @@ function M.decode_SidecarGrant(bytes)
   out.max_instances, off = read_u32(bytes, off)
   out.fork_policy, off = read_u32(bytes, off)
   out.config, off = read_bytes(bytes, off)
+  local has_durability; has_durability, off = read_u8(bytes, off)
+  if has_durability == 1 then out.durability, off = read_u32(bytes, off) elseif has_durability ~= 0 then error("syntax wire: invalid optional", 2) end
+  local has_suspend; has_suspend, off = read_u8(bytes, off)
+  if has_suspend == 1 then out.suspend, off = read_bool(bytes, off) elseif has_suspend ~= 0 then error("syntax wire: invalid optional", 2) end
   finish(bytes, off)
   return out
 end
@@ -204,7 +216,7 @@ end
 M.SIDECAR_CAPABILITY_MSG_ID = 4
 M.SIDECAR_CAPABILITY_VERSION = 1
 function M.encode_SidecarCapability(msg)
-  local out = { put_u16(M.SIDECAR_CAPABILITY_MSG_ID), put_u8(M.SIDECAR_CAPABILITY_VERSION), put_bytes(msg.kind), put_u32(msg.version), put_bytes(msg.contract_digest), put_bytes(M.encode_SidecarStrings(msg.placements)), put_u32(msg.fork_policy), put_u32(msg.max_instances_per_vm) }
+  local out = { put_u16(M.SIDECAR_CAPABILITY_MSG_ID), put_u8(M.SIDECAR_CAPABILITY_VERSION), put_bytes(msg.kind), put_u32(msg.version), put_bytes(msg.contract_digest), put_bytes(M.encode_SidecarStrings(msg.placements)), put_u32(msg.fork_policy), put_u32(msg.max_instances_per_vm), msg.durable == nil and put_u8(0) or (put_u8(1) .. put_bool(msg.durable)), msg.suspend == nil and put_u8(0) or (put_u8(1) .. put_bool(msg.suspend)) }
   return table.concat(out)
 end
 function M.decode_SidecarCapability(bytes)
@@ -216,6 +228,10 @@ function M.decode_SidecarCapability(bytes)
   out.placements, off = read_message(bytes, off, M.decode_SidecarStrings)
   out.fork_policy, off = read_u32(bytes, off)
   out.max_instances_per_vm, off = read_u32(bytes, off)
+  local has_durable; has_durable, off = read_u8(bytes, off)
+  if has_durable == 1 then out.durable, off = read_bool(bytes, off) elseif has_durable ~= 0 then error("syntax wire: invalid optional", 2) end
+  local has_suspend; has_suspend, off = read_u8(bytes, off)
+  if has_suspend == 1 then out.suspend, off = read_bool(bytes, off) elseif has_suspend ~= 0 then error("syntax wire: invalid optional", 2) end
   finish(bytes, off)
   return out
 end
@@ -396,6 +412,77 @@ function M.decode_SidecarList(bytes)
   local out = {}
   out.grant, off = read_bytes(bytes, off)
   out.kind, off = read_bytes(bytes, off)
+  finish(bytes, off)
+  return out
+end
+
+M.SIDECAR_SUSPEND_MSG_ID = 15
+M.SIDECAR_SUSPEND_VERSION = 1
+function M.encode_SidecarSuspend(msg)
+  local out = { put_u16(M.SIDECAR_SUSPEND_MSG_ID), put_u8(M.SIDECAR_SUSPEND_VERSION), put_bytes(msg.id), put_u32(msg.generation), put_bytes(msg.grant), put_bytes(msg.kind) }
+  return table.concat(out)
+end
+function M.decode_SidecarSuspend(bytes)
+  local off = header(bytes, M.SIDECAR_SUSPEND_MSG_ID)
+  local out = {}
+  out.id, off = read_bytes(bytes, off)
+  out.generation, off = read_u32(bytes, off)
+  out.grant, off = read_bytes(bytes, off)
+  out.kind, off = read_bytes(bytes, off)
+  finish(bytes, off)
+  return out
+end
+
+M.SIDECAR_RESUME_MSG_ID = 16
+M.SIDECAR_RESUME_VERSION = 1
+function M.encode_SidecarResume(msg)
+  local out = { put_u16(M.SIDECAR_RESUME_MSG_ID), put_u8(M.SIDECAR_RESUME_VERSION), put_bytes(msg.id), put_u32(msg.generation), put_bytes(msg.grant), put_bytes(msg.kind) }
+  return table.concat(out)
+end
+function M.decode_SidecarResume(bytes)
+  local off = header(bytes, M.SIDECAR_RESUME_MSG_ID)
+  local out = {}
+  out.id, off = read_bytes(bytes, off)
+  out.generation, off = read_u32(bytes, off)
+  out.grant, off = read_bytes(bytes, off)
+  out.kind, off = read_bytes(bytes, off)
+  finish(bytes, off)
+  return out
+end
+
+M.SIDECAR_LEASE_ACQUIRE_MSG_ID = 17
+M.SIDECAR_LEASE_ACQUIRE_VERSION = 1
+function M.encode_SidecarLeaseAcquire(msg)
+  local out = { put_u16(M.SIDECAR_LEASE_ACQUIRE_MSG_ID), put_u8(M.SIDECAR_LEASE_ACQUIRE_VERSION), put_bytes(msg.id), put_u32(msg.generation), put_bytes(msg.grant), put_bytes(msg.kind), put_bytes(msg.holder), put_i64(msg.ttl_ms) }
+  return table.concat(out)
+end
+function M.decode_SidecarLeaseAcquire(bytes)
+  local off = header(bytes, M.SIDECAR_LEASE_ACQUIRE_MSG_ID)
+  local out = {}
+  out.id, off = read_bytes(bytes, off)
+  out.generation, off = read_u32(bytes, off)
+  out.grant, off = read_bytes(bytes, off)
+  out.kind, off = read_bytes(bytes, off)
+  out.holder, off = read_bytes(bytes, off)
+  out.ttl_ms, off = read_i64(bytes, off)
+  finish(bytes, off)
+  return out
+end
+
+M.SIDECAR_LEASE_RELEASE_MSG_ID = 18
+M.SIDECAR_LEASE_RELEASE_VERSION = 1
+function M.encode_SidecarLeaseRelease(msg)
+  local out = { put_u16(M.SIDECAR_LEASE_RELEASE_MSG_ID), put_u8(M.SIDECAR_LEASE_RELEASE_VERSION), put_bytes(msg.id), put_u32(msg.generation), put_bytes(msg.grant), put_bytes(msg.kind), put_bytes(msg.holder) }
+  return table.concat(out)
+end
+function M.decode_SidecarLeaseRelease(bytes)
+  local off = header(bytes, M.SIDECAR_LEASE_RELEASE_MSG_ID)
+  local out = {}
+  out.id, off = read_bytes(bytes, off)
+  out.generation, off = read_u32(bytes, off)
+  out.grant, off = read_bytes(bytes, off)
+  out.kind, off = read_bytes(bytes, off)
+  out.holder, off = read_bytes(bytes, off)
   finish(bytes, off)
   return out
 end
