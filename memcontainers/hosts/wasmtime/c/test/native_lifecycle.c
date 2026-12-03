@@ -351,17 +351,22 @@ static wire service_request(const char *service, const char *body) {
     return envelope;
 }
 
-static wire mount_request(uint32_t kind, const char *path) {
+static wire mount_request_flags(uint32_t kind, const char *path, int revalidate) {
     wire request = {0}, envelope = {0};
-    put_u16(&request, 30); /* MountRequest v1 */
-    put_u8(&request, 1);
+    put_u16(&request, 30); /* MountRequest v2 */
+    put_u8(&request, 2);
     put_bytes(&request, (const uint8_t *)path, strlen(path));
-    put_u8(&request, 0); /* writable mount or unmount */
+    put_u8(&request, 0); /* writable mount, unmount, or invalidate */
+    put_u8(&request, revalidate ? 1 : 0);
     put_u16(&envelope, 21);
     put_u8(&envelope, 1);
     put_u32(&envelope, kind);
     put_bytes(&envelope, request.bytes, request.length);
     return envelope;
+}
+
+static wire mount_request(uint32_t kind, const char *path) {
+    return mount_request_flags(kind, path, 0);
 }
 
 static void run_mount_relay(const mc_host_vm_api_v1 *vm_api, const mc_host_operation_api_v1 *op_api,
@@ -508,6 +513,187 @@ static void run_mount_relay(const mc_host_vm_api_v1 *vm_api, const mc_host_opera
                         NULL),
           "unmount native driver");
     check(op_api->close(runtime, unmount_op, NULL), "close unmount operation");
+}
+
+/* A driver with one entry, `x`, that is a file until it becomes a directory
+ * holding the file `y`. Answers every request of a guest command and reports how
+ * many of them named `x/y`. */
+static int serve_changing_mount(const mc_host_vm_api_v1 *vm_api,
+                                const mc_host_operation_api_v1 *op_api,
+                                const mc_host_effect_api_v1 *effect_api, mc_host_runtime_t runtime,
+                                mc_host_handle_t vm, const char *command, int x_is_directory,
+                                char *out, size_t capacity) {
+    wire request = shell_request(command);
+    mc_host_handle_t operation = 0;
+    check(op_api->start(runtime, vm, (mc_host_bytes_v1){request.bytes, request.length}, &operation,
+                        NULL),
+          "start command against changing mount");
+    mc_host_operation_status_v1 status = MC_HOST_INIT(mc_host_operation_status_v1);
+    int reached_child = 0;
+    for (int attempt = 0; attempt < 8192; ++attempt) {
+        mc_host_drive_options_v1 options = MC_HOST_INIT(mc_host_drive_options_v1);
+        options.max_ticks = 128;
+        options.stop_mask = MC_HOST_DRIVE_ON_OPERATION | MC_HOST_DRIVE_ON_EFFECT;
+        mc_host_drive_result_v1 driven = MC_HOST_INIT(mc_host_drive_result_v1);
+        check(vm_api->vm_drive(runtime, vm, &options, &driven, NULL),
+              "drive command against changing mount");
+        check(op_api->poll(runtime, operation, &status, NULL),
+              "poll command against changing mount");
+        if (status.state == MC_HOST_OP_READY)
+            break;
+        mc_host_handle_t event = 0;
+        mc_host_effect_info_v1 info = MC_HOST_INIT(mc_host_effect_info_v1);
+        mc_host_result_t next = effect_api->next(
+            runtime, vm, UINT64_C(1) << MC_HOST_EVENT_HOST_CALL, &event, &info, NULL);
+        if (next == MC_HOST_WOULD_BLOCK)
+            continue;
+        check(next, "lease changing-mount request");
+        uint8_t frame[512];
+        mc_host_buffer_v1 buffer = {frame, sizeof(frame), 0};
+        check(effect_api->read(runtime, event, &buffer, NULL), "read changing-mount request");
+        mc_host_wire_effect_event decoded;
+        mc_host_wire_host_call_event call;
+        need(mc_host_wire_decode_effect_event(frame, buffer.required, &decoded) ==
+                     MC_HOST_WIRE_OK &&
+                 mc_host_wire_decode_host_call_event(decoded.payload.data, decoded.payload.len,
+                                                     &call) == MC_HOST_WIRE_OK &&
+                 call.request.len >= 8,
+             "decode changing-mount request");
+        size_t offset = 0;
+        uint32_t op = read_u32(call.request.data, call.request.len, &offset);
+        uint32_t path_len = read_u32(call.request.data, call.request.len, &offset);
+        need(path_len <= call.request.len - offset, "changing-mount path fits its request");
+        const char *path = (const char *)call.request.data + offset;
+        while (path_len > 0 && *path == '/') {
+            ++path;
+            --path_len;
+        }
+        int names_x = path_len == 1 && path[0] == 'x';
+        int names_child = path_len == 3 && memcmp(path, "x/y", 3) == 0;
+        reached_child += names_child;
+        uint8_t body[64];
+        size_t body_len = 4;
+        uint32_t errno_value = 0;
+        memset(body, 0, sizeof(body));
+        if (op == 5 && (names_x || (names_child && x_is_directory))) {
+            int directory = names_x && x_is_directory;
+            body[4] = directory ? 0 : 5;        /* size */
+            body[12] = directory ? 1 : 0;       /* node type */
+            body[16] = 1;                       /* nlink */
+            body[20] = directory ? 0xed : 0xa4; /* mode 0755 or 0644 */
+            body[21] = 1;
+            body_len = 4 + 44;
+        } else if (op == 0 && names_child && x_is_directory) {
+            memcpy(body + 4, "fresh", 5);
+            body_len = 9;
+        } else if (op == 0 && names_x && !x_is_directory) {
+            memcpy(body + 4, "stale", 5);
+            body_len = 9;
+        } else {
+            errno_value = names_child ? 54 : 44; /* ENOTDIR, ENOENT */
+        }
+        body[0] = (uint8_t)errno_value;
+        wire reply = {0}, response = {0};
+        put_u16(&reply, 32); /* HostCallResponse v1 */
+        put_u8(&reply, 1);
+        put_u8(&reply, 0);
+        put_bytes(&reply, body, body_len);
+        put_u16(&response, 24); /* EffectResponse v1 */
+        put_u8(&response, 1);
+        put_u32(&response, MC_HOST_EVENT_HOST_CALL);
+        put_u64(&response, event);
+        put_bytes(&response, reply.bytes, reply.length);
+        check(effect_api->respond(runtime, event,
+                                  (mc_host_bytes_v1){response.bytes, response.length}, NULL),
+              "answer changing-mount request");
+    }
+    uint8_t result[1024];
+    need(status.state == MC_HOST_OP_READY && status.result_length < sizeof(result),
+         "command against changing mount completes");
+    mc_host_buffer_v1 result_buffer = {result, sizeof(result), 0};
+    check(op_api->result(runtime, operation, &result_buffer, NULL),
+          "read changing-mount command result");
+    mc_host_wire_operation_result operation_result;
+    mc_host_wire_exec_outcome outcome;
+    need(mc_host_wire_decode_operation_result(result, result_buffer.required, &operation_result) ==
+                 MC_HOST_WIRE_OK &&
+             mc_host_wire_decode_exec_outcome(operation_result.payload.data,
+                                              operation_result.payload.len,
+                                              &outcome) == MC_HOST_WIRE_OK &&
+             outcome.stdout.len < capacity,
+         "decode changing-mount command output");
+    memcpy(out, outcome.stdout.data, outcome.stdout.len);
+    out[outcome.stdout.len] = 0;
+    check(op_api->close(runtime, operation, NULL), "close changing-mount command");
+    return reached_child;
+}
+
+static void mount_operation(const mc_host_operation_api_v1 *op_api, mc_host_runtime_t runtime,
+                            mc_host_handle_t vm, uint32_t kind, const char *path, int revalidate,
+                            const char *step) {
+    wire request = mount_request_flags(kind, path, revalidate);
+    mc_host_handle_t operation = 0;
+    check(op_api->start(runtime, vm, (mc_host_bytes_v1){request.bytes, request.length}, &operation,
+                        NULL),
+          step);
+    check(op_api->close(runtime, operation, NULL), "close mount control operation");
+}
+
+/* What the kernel learned about a mount is not proof of what is there once the
+ * driver's files change behind it. */
+static void verify_mount_revalidation(const mc_host_vm_api_v1 *vm_api,
+                                      const mc_host_operation_api_v1 *op_api,
+                                      const mc_host_effect_api_v1 *effect_api,
+                                      mc_host_runtime_t runtime, mc_host_handle_t vm) {
+    const char learn[] = "test -f /mnt/capi/x && echo learned";
+    const char read_child[] = "cat /mnt/capi/x/y 2>/dev/null; echo";
+    char out[256];
+
+    /* An ordinary mount trusts what it learned: the file it remembers hides the
+     * directory that replaced it, until the host says the files changed. */
+    mount_operation(op_api, runtime, vm, MC_HOST_OP_MOUNT, "/mnt/capi", 0,
+                    "mount driver whose files change");
+    need(serve_changing_mount(vm_api, op_api, effect_api, runtime, vm, learn, 0, out,
+                              sizeof(out)) == 0 &&
+             strstr(out, "learned") != NULL,
+         "kernel learns that x is a file");
+    need(serve_changing_mount(vm_api, op_api, effect_api, runtime, vm, read_child, 1, out,
+                              sizeof(out)) == 0 &&
+             strstr(out, "fresh") == NULL,
+         "remembered file hides the directory that replaced it");
+    wire mismatched = mount_request_flags(MC_HOST_OP_MOUNT_INVALIDATE, "/mnt/capi/x", 1);
+    mc_host_handle_t rejected = 0;
+    need(op_api->start(runtime, vm, (mc_host_bytes_v1){mismatched.bytes, mismatched.length},
+                       &rejected, NULL) == MC_HOST_INVALID_ARGUMENT &&
+             rejected == 0,
+         "invalidate takes no mount flags");
+    wire outside = mount_request_flags(MC_HOST_OP_MOUNT_INVALIDATE, "/tmp/elsewhere", 0);
+    need(op_api->start(runtime, vm, (mc_host_bytes_v1){outside.bytes, outside.length}, &rejected,
+                       NULL) == MC_HOST_KERNEL_ERROR &&
+             rejected == 0,
+         "invalidate refuses a path no mount holds");
+    mount_operation(op_api, runtime, vm, MC_HOST_OP_MOUNT_INVALIDATE, "/mnt/capi/x", 0,
+                    "invalidate what the kernel learned about x");
+    need(serve_changing_mount(vm_api, op_api, effect_api, runtime, vm, read_child, 1, out,
+                              sizeof(out)) > 0 &&
+             strstr(out, "fresh") != NULL,
+         "after invalidation the driver is asked again");
+    mount_operation(op_api, runtime, vm, MC_HOST_OP_UNMOUNT, "/mnt/capi", 0,
+                    "unmount driver whose files change");
+
+    /* A revalidating mount asks the driver without being told. */
+    mount_operation(op_api, runtime, vm, MC_HOST_OP_MOUNT, "/mnt/capi", 1,
+                    "mount revalidating driver");
+    need(serve_changing_mount(vm_api, op_api, effect_api, runtime, vm, learn, 0, out,
+                              sizeof(out)) == 0 &&
+             strstr(out, "learned") != NULL,
+         "revalidating mount learns that x is a file");
+    need(serve_changing_mount(vm_api, op_api, effect_api, runtime, vm, read_child, 1, out,
+                              sizeof(out)) > 0 &&
+             strstr(out, "fresh") != NULL,
+         "revalidating mount sees the directory that replaced the file");
+    mount_operation(op_api, runtime, vm, MC_HOST_OP_UNMOUNT, "/mnt/capi", 0,
+                    "unmount revalidating driver");
 }
 
 static void cancel_mount_relay(const mc_host_vm_api_v1 *vm_api,
@@ -2764,6 +2950,8 @@ static void verify_replay(const mc_host_api_v1 *api, const mc_host_vm_api_v1 *vm
     mc_host_handle_t recorded =
         restore_for_replay(vm_api, runtime, kernel, plan, origin, origin_info.length, manifest,
                            manifest_buffer.required);
+    check(attachment_api->vm_attach_update(runtime, recorded, plan, NULL),
+          "replace attachments in the recording");
     wire write = filesystem_request(MC_HOST_OP_FS_WRITE, "/tmp/replay.luau",
                                     (const uint8_t *)script, sizeof(script) - 1);
     mc_host_handle_t operation = 0;
@@ -2819,7 +3007,7 @@ static void verify_replay(const mc_host_api_v1 *api, const mc_host_vm_api_v1 *vm
     uint8_t *recorded_end = capture_full(snap_api, runtime, recorded, &recorded_info);
     replay_log log = {0};
     drain_transcript(effect_api, runtime, recorded, &log);
-    need(log.count == 8, "the recording holds every input of the run");
+    need(log.count == 9, "the recording holds every input of the run");
     check(vm_api->vm_close(runtime, recorded, NULL), "close recorded VM");
 
     /* The replay: the same snapshot, the same ambient inputs, the recorded entries. */
@@ -2833,6 +3021,13 @@ static void verify_replay(const mc_host_api_v1 *api, const mc_host_vm_api_v1 *vm
                   runtime, replayed, (mc_host_bytes_v1){log.frames[index], log.lengths[index]},
                   &started, NULL),
               "apply recorded entry");
+        mc_host_wire_effect_transcript_entry applied;
+        need(mc_host_wire_decode_effect_transcript_entry(log.frames[index], log.lengths[index],
+                                                         &applied) == MC_HOST_WIRE_OK,
+             "decode applied entry");
+        if (applied.direction == MC_HOST_TRANSCRIPT_ATTACH_UPDATE)
+            check(attachment_api->vm_attach_update(runtime, replayed, plan, NULL),
+                  "repeat the attachment update at its tick");
         if (started != 0) {
             need(replayed_operation == 0, "the recording starts two operations");
             if (replayed_write == 0)
@@ -2889,6 +3084,9 @@ static void verify_replay(const mc_host_api_v1 *api, const mc_host_vm_api_v1 *vm
                       runtime, diverging, (mc_host_bytes_v1){log.frames[index], log.lengths[index]},
                       &started, NULL),
                   "apply entry before the divergence");
+            if (entry.direction == MC_HOST_TRANSCRIPT_ATTACH_UPDATE)
+                check(attachment_api->vm_attach_update(runtime, diverging, plan, NULL),
+                      "repeat the attachment update before the divergence");
         }
     }
     need(diverged, "the recording holds a request");
@@ -2915,6 +3113,51 @@ static void verify_replay(const mc_host_api_v1 *api, const mc_host_vm_api_v1 *vm
     check(attachment_api->plan_close(runtime, plan, NULL), "close replay plan");
     check(vm_api->kernel_close(runtime, kernel, NULL), "close replay kernel");
     check(api->runtime_close(runtime, NULL), "close replay runtime");
+}
+
+/* Plans, layers, and terminal input are bounded by what the application sets. */
+static void verify_runtime_bounds(const mc_host_api_v1 *api, const mc_host_vm_api_v1 *vm_api,
+                                  const mc_host_attachment_api_v1 *attachment_api,
+                                  const uint8_t *kernel_bytes, size_t kernel_length,
+                                  const uint8_t *image, size_t image_length) {
+    mc_host_runtime_options_v1 options = MC_HOST_INIT(mc_host_runtime_options_v1);
+    options.max_plans = 1;
+    options.max_layers = 1;
+    options.max_terminal_input_bytes = 4;
+    mc_host_runtime_t runtime = 0;
+    check(api->runtime_create(&options, &runtime, NULL), "create narrowly bounded runtime");
+    mc_host_handle_t kernel = 0;
+    mc_host_kernel_info_v1 kernel_info = MC_HOST_INIT(mc_host_kernel_info_v1);
+    check(vm_api->kernel_load(runtime, (mc_host_bytes_v1){kernel_bytes, kernel_length}, &kernel,
+                              &kernel_info, NULL),
+          "load bounded kernel");
+    mc_host_handle_t plan = 0, second_plan = 0;
+    check(attachment_api->plan_create(runtime, &plan, NULL), "create the one allowed plan");
+    need(attachment_api->plan_create(runtime, &second_plan, NULL) == MC_HOST_RESOURCE_LIMIT &&
+             second_plan == 0,
+         "plan limit is the application's");
+    check(attachment_api->plan_close(runtime, plan, NULL), "close the one allowed plan");
+
+    mc_host_bytes_v1 layers[2] = {{image, image_length}, {image, image_length}};
+    mc_host_vm_create_options_v1 create = MC_HOST_INIT(mc_host_vm_create_options_v1);
+    create.layers = layers;
+    create.layer_count = 2;
+    create.requested_workers = -1;
+    mc_host_handle_t vm = 0;
+    need(vm_api->vm_create(runtime, kernel, 0, &create, &vm, NULL) == MC_HOST_RESOURCE_LIMIT &&
+             vm == 0,
+         "layer limit is the application's");
+    create.layer_count = 1;
+    check(vm_api->vm_create(runtime, kernel, 0, &create, &vm, NULL), "boot bounded VM");
+    const uint8_t input[] = "12345";
+    need(vm_api->terminal_input(runtime, vm, (mc_host_bytes_v1){input, 5}, NULL) ==
+             MC_HOST_RESOURCE_LIMIT,
+         "terminal input limit is the application's");
+    check(vm_api->terminal_input(runtime, vm, (mc_host_bytes_v1){input, 4}, NULL),
+          "terminal input within the limit is taken");
+    check(vm_api->vm_close(runtime, vm, NULL), "close bounded VM");
+    check(vm_api->kernel_close(runtime, kernel, NULL), "close bounded kernel");
+    check(api->runtime_close(runtime, NULL), "close bounded runtime");
 }
 
 static void verify_operation_result_quota(const mc_host_api_v1 *api,
@@ -3281,6 +3524,7 @@ int main(int argc, char **argv) {
     run_service_call(&vm_api, &op_api, runtime, vm);
     run_catalog_apply(&vm_api, &op_api, runtime, vm);
     run_mount_relay(&vm_api, &op_api, &effect_api, runtime, vm);
+    verify_mount_revalidation(&vm_api, &op_api, &effect_api, runtime, vm);
     run_persist_relay(&vm_api, &op_api, &effect_api, runtime, vm);
     run_http_relay(&vm_api, &op_api, &effect_api, runtime, vm);
     run_ws_relay(&vm_api, &op_api, &snap_api, &effect_api, runtime, vm);
@@ -3704,6 +3948,7 @@ int main(int argc, char **argv) {
     verify_ambient_inputs(&api, &vm_api, &op_api, &snap_api, kernel, kernel_len, image, image_len);
     verify_replay(&api, &vm_api, &op_api, &snap_api, &effect_api, &attachment_api, kernel,
                   kernel_len, image, image_len);
+    verify_runtime_bounds(&api, &vm_api, &attachment_api, kernel, kernel_len, image, image_len);
     verify_operation_result_quota(&api, &vm_api, &op_api, &output_api, kernel, kernel_len,
                                   base_image, base_image_length);
     free(base_image);

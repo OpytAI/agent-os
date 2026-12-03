@@ -611,6 +611,7 @@ export class Vm {
             mount.path,
             mount.driver,
             mount.readOnly ?? mount.driver.readOnly ?? false,
+            mount.revalidate ?? false,
           );
         }
         const catalog = await readRestoredCatalogState(childBackend);
@@ -706,13 +707,25 @@ export class Vm {
    *  via `vm.fs.*` are proxied to it. Visible to subsequently-spawned tasks.
    *  Supported by embedded and served backends; served relays the driver over the
    *  per-VM control WebSocket. */
-  async mount(path: string, driver: Driver, opts: { readOnly?: boolean } = {}): Promise<void> {
+  async mount(
+    path: string,
+    driver: Driver,
+    opts: { readOnly?: boolean; revalidate?: boolean } = {},
+  ): Promise<void> {
     const readOnly = opts.readOnly ?? driver.readOnly ?? false;
-    await this.backend.mount(path, driver, readOnly);
-    const spec = { path, driver, readOnly };
+    const revalidate = opts.revalidate ?? false;
+    await this.backend.mount(path, driver, readOnly, revalidate);
+    const spec = { path, driver, readOnly, revalidate };
     const existing = this.registeredMounts.findIndex((m) => m.path === path);
     if (existing >= 0) this.registeredMounts[existing] = spec;
     else this.registeredMounts.push(spec);
+  }
+
+  /** Tell the VM that a mounted driver's files changed. The kernel forgets what it
+   *  learned for `path` and everything beneath it, and asks the driver again. `path`
+   *  is a guest path: a mount point or anything inside one. */
+  async invalidateMount(path: string): Promise<void> {
+    await this.backend.invalidateMount(path);
   }
 
   /** Remove a host-backed mount installed by {@link Vm.mount}. */
@@ -1083,9 +1096,8 @@ async function makeEmbedded(
   const backend = new EmbeddedBackend(host, stdout, tools, sidecars, activeBase, store);
   attachLoadedGitEngines(backend, gitEngines);
   try {
-    const { bootstrapHostCompiler, callerMaskForBootTier, defaultTierForBootTier } = await import(
-      "./compiler/host.js"
-    );
+    const { bootstrapHostCompiler, callerMaskForBootTier, defaultTierForBootTier } =
+      await import("./compiler/host.js");
     const { HARD_FUEL, HARD_MEM, HARD_TABLE } = await import("./compiler/request.js");
     let callerMask = 0xff;
     let defaultTier = 1;
@@ -1146,7 +1158,12 @@ async function makeEmbedded(
     // Install boot-time mounts before the backend is returned (and before any
     // exec), so the first command already sees them. Declaration order is kept.
     for (const m of opts.mounts ?? []) {
-      await backend.mount(m.path, m.driver, m.readOnly ?? m.driver.readOnly ?? false);
+      await backend.mount(
+        m.path,
+        m.driver,
+        m.readOnly ?? m.driver.readOnly ?? false,
+        m.revalidate ?? false,
+      );
     }
     // Default gitfs mounts for each loaded engine (collision-checked at bootstrap).
     await mountDefaultGitFs(backend, gitEngines);
@@ -1808,6 +1825,7 @@ async function makeRemote(
         mount.path,
         mount.driver,
         mount.readOnly ?? mount.driver.readOnly ?? false,
+        mount.revalidate ?? false,
       );
     }
     return { backend, opts, catalog };

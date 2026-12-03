@@ -1,6 +1,6 @@
 # Native embedder contract
 
-ABI **1.4**.
+ABI **1.6**.
 
 | Constant | Type | Value |
 | --- | --- | ---: |
@@ -52,6 +52,9 @@ ABI **1.4**.
 | `MC_HOST_FEATURE_LIVE_ATTACHMENT` | `u64` | 32768 |
 | `MC_HOST_FEATURE_REPLAY` | `u64` | 65536 |
 | `MC_HOST_DEFAULT_MAX_VMS` | `u32` | 16 |
+| `MC_HOST_DEFAULT_MAX_PLANS` | `u32` | 64 |
+| `MC_HOST_DEFAULT_MAX_LAYERS` | `u32` | 64 |
+| `MC_HOST_DEFAULT_MAX_TERMINAL_INPUT_BYTES` | `u32` | 16777216 |
 | `MC_HOST_DEFAULT_MAX_DRIVE_TICKS` | `u32` | 1000 |
 | `MC_HOST_DEFAULT_MAX_OUTPUT_BYTES` | `u32` | 4194304 |
 | `MC_HOST_DEFAULT_MAX_OUTPUT_RECORDS` | `u32` | 4096 |
@@ -136,6 +139,7 @@ ABI **1.4**.
 | `MC_HOST_OP_SERVICE_CALL` | `u32` | 15 |
 | `MC_HOST_OP_COMMIT_LAYER` | `u32` | 16 |
 | `MC_HOST_OP_CATALOG_INJECT` | `u32` | 17 |
+| `MC_HOST_OP_MOUNT_INVALIDATE` | `u32` | 18 |
 | `MC_HOST_ATTACHMENT_HOST_CALL` | `u32` | 1 |
 | `MC_HOST_ATTACHMENT_PERSIST` | `u32` | 2 |
 | `MC_HOST_ATTACHMENT_HTTP_APPLICATION` | `u32` | 3 |
@@ -169,6 +173,7 @@ ABI **1.4**.
 | `MC_HOST_TRANSCRIPT_OPERATION_START` | `u32` | 10 |
 | `MC_HOST_TRANSCRIPT_OPERATION_CANCEL` | `u32` | 11 |
 | `MC_HOST_TRANSCRIPT_SNAPSHOT` | `u32` | 12 |
+| `MC_HOST_TRANSCRIPT_ATTACH_UPDATE` | `u32` | 13 |
 
 | Layout | Size | Align |
 | --- | ---: | ---: |
@@ -212,7 +217,7 @@ ABI **1.4**.
 | `FilesystemRequest` | 27 | 1 | 18874368 |
 | `LayerCommitResult` | 28 | 1 | 16777216 |
 | `HostCallAttachment` | 29 | 1 | 1048576 |
-| `MountRequest` | 30 | 1 | 1048576 |
+| `MountRequest` | 30 | 2 | 1048576 |
 | `HostCallEvent` | 31 | 1 | 4194304 |
 | `HostCallResponse` | 32 | 1 | 16777216 |
 | `EffectCancel` | 33 | 1 | 64 |

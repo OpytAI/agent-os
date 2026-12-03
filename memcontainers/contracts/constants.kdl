@@ -198,6 +198,11 @@ mount-op {
     MOUNT_OP_RENAME  4
     MOUNT_OP_STAT    5
     MOUNT_OP_WRITE   6
+    // Flags of `mc_ctl_mount`. REVALIDATE is for a driver whose files change behind the
+    // mount: learned metadata then answers only for directories on the way to a path, and
+    // `mc_ctl_mount_invalidate` drops what was learned.
+    MOUNT_FLAG_READ_ONLY  1
+    MOUNT_FLAG_REVALIDATE 2
 }
 
 // Host-backed persistence opcodes and GET body tags. The bridge import shape

@@ -587,7 +587,7 @@ export class EmbeddedBackend implements Backend {
    *  host-call handler keyed by the mount path, then mount a `MountFs` there.
    *  K21/R63: one gitfs driver **per path**; distinct paths may each carry gitfs.
    *  Remounting gitfs at an already-live path fails closed. */
-  async mount(path: string, driver: Driver, readOnly: boolean): Promise<void> {
+  async mount(path: string, driver: Driver, readOnly: boolean, revalidate = false): Promise<void> {
     if (isGitFsDriver(driver)) {
       if (this.gitFsMountPaths.has(path)) {
         throw new Error(`gitfs already mounted at ${path}; one gitfs engine per mount path (K21)`);
@@ -595,7 +595,10 @@ export class EmbeddedBackend implements Backend {
       this.gitFsMountPaths.add(path);
     }
     this.tools.registerRaw(path, (body) => dispatchMount(driver, body));
-    this.host.mount(path, readOnly || !!driver.readOnly);
+    this.host.mount(path, readOnly || !!driver.readOnly, revalidate);
+  }
+  async invalidateMount(path: string): Promise<void> {
+    this.host.mountInvalidate(path);
   }
   async unmount(path: string): Promise<void> {
     this.host.unmount(path);

@@ -133,6 +133,8 @@ export const MOUNT_OP_UNLINK = 3;
 export const MOUNT_OP_RENAME = 4;
 export const MOUNT_OP_STAT = 5;
 export const MOUNT_OP_WRITE = 6;
+export const MOUNT_FLAG_READ_ONLY = 1;
+export const MOUNT_FLAG_REVALIDATE = 2;
 
 // persist-op
 export const PERSIST_OP_GET = 1;

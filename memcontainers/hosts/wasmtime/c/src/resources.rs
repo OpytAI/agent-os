@@ -33,7 +33,6 @@ pub const OPERATION_KIND: u8 = 7;
 pub const PLAN_KIND: u8 = 8;
 pub const EFFECT_KIND: u8 = 9;
 pub const SOCKET_KIND: u8 = 10;
-const MAX_PLANS: usize = 64;
 const MAX_PLAN_DEFINITION_BYTES: usize = contract::MC_HOST_HARD_MAX_PLAN_DEFINITION_BYTES as usize;
 
 #[derive(Clone, Copy)]
@@ -55,6 +54,9 @@ pub struct RuntimeLimits {
     pub max_snapshot_handles: usize,
     pub max_operation_result_bytes: usize,
     pub max_message_bytes: usize,
+    pub max_plans: usize,
+    pub max_layers: usize,
+    pub max_terminal_input_bytes: usize,
 }
 
 impl RuntimeLimits {
@@ -82,6 +84,9 @@ impl RuntimeLimits {
         max_message_bytes: u32,
         max_effect_event_bytes: u32,
         max_effect_single_response_bytes: u32,
+        max_plans: u32,
+        max_layers: u32,
+        max_terminal_input_bytes: u32,
     ) -> Result<Self, u32> {
         // Counts and aggregate byte quotas are the application's to set. Only a
         // single frame has a hard maximum, because the wire format bounds it.
@@ -216,6 +221,21 @@ impl RuntimeLimits {
             } as usize)
                 .min(max_message_bytes),
             max_message_bytes,
+            max_plans: if max_plans == 0 {
+                contract::MC_HOST_DEFAULT_MAX_PLANS
+            } else {
+                max_plans
+            } as usize,
+            max_layers: if max_layers == 0 {
+                contract::MC_HOST_DEFAULT_MAX_LAYERS
+            } else {
+                max_layers
+            } as usize,
+            max_terminal_input_bytes: if max_terminal_input_bytes == 0 {
+                contract::MC_HOST_DEFAULT_MAX_TERMINAL_INPUT_BYTES
+            } else {
+                max_terminal_input_bytes
+            } as usize,
         })
     }
 }
@@ -1015,6 +1035,14 @@ impl VmRecord {
     }
 }
 
+/// What a mount operation does to the path it names.
+#[derive(Clone, Copy)]
+pub enum MountAction {
+    Mount { read_only: bool, revalidate: bool },
+    Unmount,
+    Invalidate,
+}
+
 /// Marks a relay as being driven for as long as the drive holds it.
 struct Driving<'a>(&'a Relay);
 
@@ -1152,6 +1180,14 @@ impl RuntimeState {
         self.limits.max_image_bytes
     }
 
+    pub fn max_layers(&self) -> usize {
+        self.limits.max_layers
+    }
+
+    pub fn max_terminal_input_bytes(&self) -> usize {
+        self.limits.max_terminal_input_bytes
+    }
+
     pub fn max_message_bytes(&self) -> usize {
         self.limits.max_message_bytes
     }
@@ -1173,7 +1209,7 @@ impl RuntimeState {
             .resources
             .lock()
             .map_err(|_| contract::MC_HOST_INTERNAL)?;
-        if resources.plans.live >= MAX_PLANS {
+        if resources.plans.live >= self.limits.max_plans {
             return Err(contract::MC_HOST_RESOURCE_LIMIT);
         }
         resources
@@ -1510,12 +1546,22 @@ impl RuntimeState {
         .map_err(|_| contract::MC_HOST_INVALID_STATE)?;
         host::validate_native_restored_mounts(host, &routes, true)
             .map_err(|_| contract::MC_HOST_INVALID_STATE)?;
+        // The identities the VM now holds are an input: a replay must reach this
+        // tick with the same attachments.
+        let identities = live_manifest(candidate.as_ref()).encode();
+        vm.can_record(identities.len())?;
         vm.relay
             .as_ref()
             .ok_or(contract::MC_HOST_INTERNAL)?
             .replace_routes(routes)?;
         *attachments = candidate;
-        Ok(())
+        vm.record(
+            contract::MC_HOST_TRANSCRIPT_ATTACH_UPDATE,
+            0,
+            0,
+            &[],
+            &identities,
+        )
     }
 
     pub fn effect_next(&self, vm_handle: u64, mask: u64) -> Result<(u64, u32, u64), u32> {
@@ -1921,7 +1967,7 @@ impl RuntimeState {
         plan_handle: u64,
         config: VmConfig,
     ) -> Result<u64, u32> {
-        if config.layers.len() > 64
+        if config.layers.len() > self.limits.max_layers
             || config.requested_workers.is_some_and(|workers| workers < 0)
             || !(0..=4).contains(&config.contract_tier)
         {
@@ -2366,7 +2412,7 @@ impl RuntimeState {
                     .resources
                     .lock()
                     .map_err(|_| contract::MC_HOST_INTERNAL)?;
-                if resources.plans.live >= MAX_PLANS {
+                if resources.plans.live >= self.limits.max_plans {
                     return Err(contract::MC_HOST_RESOURCE_LIMIT);
                 }
                 resources.plans.insert(self.namespace, plan)?
@@ -2813,12 +2859,7 @@ impl RuntimeState {
         }
     }
 
-    pub fn start_mount(
-        &self,
-        vm_handle: u64,
-        path: &str,
-        read_only: Option<bool>,
-    ) -> Result<u64, u32> {
+    pub fn start_mount(&self, vm_handle: u64, path: &str, action: MountAction) -> Result<u64, u32> {
         if path.is_empty() || !path.starts_with('/') || path.contains('\0') {
             return Err(contract::MC_HOST_INVALID_ARGUMENT);
         }
@@ -2833,16 +2874,18 @@ impl RuntimeState {
             return Err(contract::MC_HOST_POISONED);
         }
         drop(observed);
-        if read_only.is_some() && !vm.relay.as_ref().is_some_and(|relay| relay.has_route(path)) {
+        if matches!(action, MountAction::Mount { .. })
+            && !vm.relay.as_ref().is_some_and(|relay| relay.has_route(path))
+        {
             return Err(contract::MC_HOST_INVALID_ARGUMENT);
         }
         if vm.live_operations()?.len() >= self.limits.max_operations_per_vm {
             return Err(contract::MC_HOST_RESOURCE_LIMIT);
         }
-        let kind = if read_only.is_some() {
-            contract::MC_HOST_OP_MOUNT
-        } else {
-            contract::MC_HOST_OP_UNMOUNT
+        let kind = match action {
+            MountAction::Mount { .. } => contract::MC_HOST_OP_MOUNT,
+            MountAction::Unmount => contract::MC_HOST_OP_UNMOUNT,
+            MountAction::Invalidate => contract::MC_HOST_OP_MOUNT_INVALIDATE,
         };
         let record = Arc::new(OperationRecord::new(
             vm_handle,
@@ -2862,9 +2905,17 @@ impl RuntimeState {
             .lock()
             .map_err(|_| contract::MC_HOST_INTERNAL)?
             .push(Arc::downgrade(&record));
-        let result = match read_only {
-            Some(read_only) => host.mount(path, read_only),
-            None => host.unmount(path),
+        let result = match action {
+            MountAction::Mount {
+                read_only,
+                revalidate: false,
+            } => host.mount(path, read_only),
+            MountAction::Mount {
+                read_only,
+                revalidate: true,
+            } => host.mount_revalidating(path, read_only),
+            MountAction::Unmount => host.unmount(path),
+            MountAction::Invalidate => host.mount_invalidate(path),
         };
         match result {
             Ok(()) => {
@@ -3129,6 +3180,9 @@ impl RuntimeState {
                 vm.cancel_operation(&record)?
             }
             contract::MC_HOST_TRANSCRIPT_SNAPSHOT => relay.mark_snapshot(&entry.head)?,
+            // A plan holds host objects, so the caller repeats the update itself;
+            // the entry only names the tick to do it at.
+            contract::MC_HOST_TRANSCRIPT_ATTACH_UPDATE => {}
             _ => return Err(contract::MC_HOST_INVALID_ARGUMENT),
         }
         Ok(0)

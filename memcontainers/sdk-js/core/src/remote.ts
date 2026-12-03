@@ -431,18 +431,31 @@ export class RemoteBackend implements Backend {
     return responseBytes(response);
   }
 
-  async mount(path: string, driver: Driver, readOnly: boolean): Promise<void> {
+  async mount(path: string, driver: Driver, readOnly: boolean, revalidate = false): Promise<void> {
     const socket = this.unified();
     await socket.ensure();
     this.drivers.set(path, driver);
     const response = await fetch(this.vmUrl("/mounts"), {
       method: "POST",
       headers: { ...this.headers, "content-type": "application/json" },
-      body: JSON.stringify({ path, kind: "host-call", source: path, readOnly }),
+      body: JSON.stringify({ path, kind: "host-call", source: path, readOnly, revalidate }),
     });
     if (!response.ok) {
       this.drivers.delete(path);
       throw new Error(`remote mount ${path}: ${response.status} ${await safeText(response)}`);
+    }
+  }
+
+  async invalidateMount(path: string): Promise<void> {
+    const response = await fetch(this.vmUrl("/mounts/invalidate"), {
+      method: "POST",
+      headers: { ...this.headers, "content-type": "application/json" },
+      body: JSON.stringify({ path }),
+    });
+    if (!response.ok) {
+      throw new Error(
+        `remote invalidate mount ${path}: ${response.status} ${await safeText(response)}`,
+      );
     }
   }
 

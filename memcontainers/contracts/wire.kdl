@@ -224,6 +224,9 @@ route "POST" "/v1/vms/{id}/mounts" req="AttachMount" res="Mount" {
 route "DELETE" "/v1/vms/{id}/mounts" req="DetachMount" res="DetachMount" {
   doc "Detach a mount by mount id or guest path."
 }
+route "POST" "/v1/vms/{id}/mounts/invalidate" req="InvalidateMount" res="InvalidateMount" {
+  doc "Forget what the kernel learned for a guest path and everything beneath it in its mount. Call it when the driver's files changed behind the mount."
+}
 
 // REST schema stubs.
 //
@@ -522,6 +525,11 @@ schema "AttachMount" kind="json" {
   field "path" type="Path" required=1
   field "kind" type="MountKind" required=1
   field "source" type="MountSource" required=1
+  field "readOnly" type="bool" required=0
+  field "revalidate" type="bool" required=0
+}
+schema "InvalidateMount" kind="json" {
+  field "path" type="Path" required=1
 }
 schema "DetachMount" kind="json" {
   field "id" type="MountId" required=0

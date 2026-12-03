@@ -123,10 +123,13 @@ pub struct MountChannel {
     meta: BTreeMap<String, Metadata>,
     /// Writes awaiting host acknowledgement.
     pending_commits: Vec<PendingCommit>,
+    /// The driver's files change behind the mount, so learned metadata is not
+    /// proof of what is there now (see [`MountFs::stat`]).
+    revalidate: bool,
 }
 
 impl MountChannel {
-    fn new(driver: &str) -> Rc<RefCell<MountChannel>> {
+    fn new(driver: &str, revalidate: bool) -> Rc<RefCell<MountChannel>> {
         let mut meta = BTreeMap::new();
         meta.insert(String::from("/"), Metadata::dir());
         Rc::new(RefCell::new(MountChannel {
@@ -134,7 +137,19 @@ impl MountChannel {
             inflight: BTreeMap::new(),
             meta,
             pending_commits: Vec::new(),
+            revalidate,
         }))
+    }
+
+    /// Forget what was learned about `path` and everything beneath it. The mount
+    /// root stays a directory.
+    fn invalidate(&mut self, path: &str) {
+        if path == "/" {
+            self.meta.clear();
+            self.meta.insert(String::from("/"), Metadata::dir());
+        } else {
+            proxy::forget_path(&mut self.meta, path);
+        }
     }
 
     /// Drive parked write-commits forward; drop each once the host acknowledges
@@ -222,6 +237,32 @@ pub fn drain_all(is_caller_alive: impl Fn(CallerId) -> bool) {
 /// uses this — NOT the global `inflight_egress` — to know when a mount write is
 /// durable, so a write's durability isn't coupled to unrelated egress (an open
 /// WebSocket, a concurrent HTTP fetch) that would otherwise keep egress non-zero.
+/// Forget the learned metadata for the absolute path `path` and everything beneath
+/// it, in every mount whose point is `path` or a directory above it. Returns whether
+/// any mount held the path. The host calls this when its driver's files have changed
+/// behind the mount.
+pub fn invalidate(path: &str) -> bool {
+    let reg = unsafe { MOUNT_REGISTRY.get() };
+    let mut held = false;
+    for ch in reg.iter() {
+        let mut channel = ch.borrow_mut();
+        let inside = if path == channel.driver {
+            Some("/")
+        } else if channel.driver == "/" {
+            Some(path)
+        } else {
+            path.strip_prefix(channel.driver.as_str())
+                .filter(|rest| rest.starts_with('/'))
+        };
+        if let Some(inside) = inside {
+            let inside = String::from(inside);
+            channel.invalidate(&inside);
+            held = true;
+        }
+    }
+    held
+}
+
 pub fn pending_commit_count() -> usize {
     let reg = unsafe { MOUNT_REGISTRY.get() };
     reg.iter().map(|ch| ch.borrow().pending_commits.len()).sum()
@@ -239,8 +280,8 @@ impl MountFs {
     /// Create a host-backed mount whose driver is reached under the host-call name
     /// `driver` (the absolute mount path). Registers the channel for per-tick
     /// commit draining.
-    pub fn new(driver: &str) -> Self {
-        let channel = MountChannel::new(driver);
+    pub fn new(driver: &str, revalidate: bool) -> Self {
+        let channel = MountChannel::new(driver, revalidate);
         unsafe { MOUNT_REGISTRY.get().push(Rc::clone(&channel)) };
         MountFs { channel }
     }
@@ -430,8 +471,16 @@ impl FileSystem for MountFs {
         // must never yield. Cached driver-proven metadata wins; an unknown path is
         // a provisional searchable directory so nested keys (`/mnt/s3/p/object`)
         // can reach the terminal op that asks the driver for the real answer.
-        if let Some(meta) = proxy::cached_meta(&self.channel.borrow().meta, path.as_str()) {
-            return Ok(meta);
+        //
+        // A revalidating mount trusts the cache only for directories: something
+        // other than this mount changes the driver's files, so a remembered file
+        // may now be a directory, or gone. Answering "searchable directory" sends
+        // the caller on to the terminal op, and the driver settles what is there.
+        let channel = self.channel.borrow();
+        if let Some(meta) = proxy::cached_meta(&channel.meta, path.as_str()) {
+            if !channel.revalidate || meta.node_type == crate::vfs::traits::NodeType::Dir {
+                return Ok(meta);
+            }
         }
         Ok(Metadata::dir())
     }

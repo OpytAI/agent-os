@@ -1797,13 +1797,14 @@ pub(crate) fn mc_ctl_symlink(
 /// Mount a host-backed driver at `path`. The driver is reached over
 /// the `mc_host_call` bridge under a handler name equal to `path` — the Unix
 /// convention: a mount's name IS its absolute path (conventionally under `/mnt/`).
-/// `read_only != 0` mounts it read-only (the namespace rejects writes). The mount
+/// `flags` is a set of `MOUNT_FLAG_*` bits: READ_ONLY makes the namespace reject
+/// writes, and REVALIDATE marks a driver whose files change behind the mount. The mount
 /// goes into the ROOT namespace, so every subsequent `vm.exec`/`vm.session` (which
 /// forks root) and every `vm.fs.*` op resolves it. The guest login shell owns a
 /// per-process fork created during boot, so mirror the host mount into that one
 /// long-lived namespace as well; otherwise commands typed at the prompt disagree
 /// with `vm.exec` about what is mounted. Returns 0 or a negative errno.
-pub(crate) fn mc_ctl_mount(path_ptr: u32, path_len: u32, read_only: i32) -> i32 {
+pub(crate) fn mc_ctl_mount(path_ptr: u32, path_len: u32, flags: i32) -> i32 {
     let _bkl = sync::lock_kernel();
     unsafe {
         if !STATE.is_initialized() {
@@ -1819,8 +1820,14 @@ pub(crate) fn mc_ctl_mount(path_ptr: u32, path_len: u32, read_only: i32) -> i32 
         if !path.starts_with('/') {
             return -EINVAL;
         }
-        let read_only = read_only != 0;
-        let fs = crate::fs::MountFs::new(&path);
+        const KNOWN: i32 =
+            (wasm::abi::MOUNT_FLAG_READ_ONLY | wasm::abi::MOUNT_FLAG_REVALIDATE) as i32;
+        if flags & !KNOWN != 0 {
+            return -EINVAL;
+        }
+        let read_only = flags & wasm::abi::MOUNT_FLAG_READ_ONLY as i32 != 0;
+        let revalidate = flags & wasm::abi::MOUNT_FLAG_REVALIDATE as i32 != 0;
+        let fs = crate::fs::MountFs::new(&path, revalidate);
         STATE
             .ns()
             .mount_labeled(&path, Box::new(fs), "mountfs", read_only);
@@ -1830,10 +1837,33 @@ pub(crate) fn mc_ctl_mount(path_ptr: u32, path_len: u32, read_only: i32) -> i32 
             .get_task(login_pid)
             .and_then(|task| task.namespace())
         {
-            let login_fs = crate::fs::MountFs::new(&path);
+            let login_fs = crate::fs::MountFs::new(&path, revalidate);
             login_ns.mount_labeled(&path, Box::new(login_fs), "mountfs", read_only);
         }
         0
+    }
+}
+
+/// Forget the metadata learned for `path` and everything beneath it, in the
+/// host-backed mount that holds it. Returns 0, or `-ENOENT` when no mount does.
+pub(crate) fn mc_ctl_mount_invalidate(path_ptr: u32, path_len: u32) -> i32 {
+    let _bkl = sync::lock_kernel();
+    unsafe {
+        if !STATE.is_initialized() {
+            return -EIO;
+        }
+        let path = match ctl_str(path_ptr, path_len) {
+            Some(p) => p,
+            None => return -EINVAL,
+        };
+        if !path.starts_with('/') {
+            return -EINVAL;
+        }
+        if crate::fs::mountfs::invalidate(&path) {
+            0
+        } else {
+            -ENOENT
+        }
     }
 }
 

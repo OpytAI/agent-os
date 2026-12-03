@@ -12,7 +12,6 @@ use super::*;
 // The runtime's own limits decide what is accepted. This only bounds a caller's
 // length by the width of those limits before a slice is formed over it.
 pub(super) const MAX_LIMITED_BYTES: u64 = u32::MAX as u64;
-const MAX_INPUT_BYTES: u64 = 16 * 1024 * 1024;
 
 pub(super) unsafe fn bytes<'a>(value: Bytes, maximum: u64) -> Result<&'a [u8], ResultCode> {
     if value.len > maximum {
@@ -187,7 +186,11 @@ pub unsafe extern "C" fn vm_create(
         } else {
             None
         };
-        if options.layer_count > 64 || (options.layer_count != 0 && options.layers.is_null()) {
+        let active = ActiveRuntime::acquire(runtime)?;
+        if options.layer_count > active.state.max_layers() as u64 {
+            return Err(contract::MC_HOST_RESOURCE_LIMIT);
+        }
+        if options.layer_count != 0 && options.layers.is_null() {
             return Err(contract::MC_HOST_INVALID_ARGUMENT);
         }
         if options.layer_count != 0 && (options.layers as usize) % align_of::<Bytes>() != 0 {
@@ -201,7 +204,6 @@ pub unsafe extern "C" fn vm_create(
         ) {
             return Err(contract::MC_HOST_INVALID_ARGUMENT);
         }
-        let active = ActiveRuntime::acquire(runtime)?;
         let max_image_bytes = active.state.max_image_bytes() as u64;
         let mut layers = Vec::with_capacity(options.layer_count as usize);
         let mut total = 0u64;
@@ -511,8 +513,9 @@ pub unsafe extern "C" fn terminal_input(
     error: *mut Error,
 ) -> ResultCode {
     guard_vm(error, runtime, vm, || {
-        let input = unsafe { bytes(input, MAX_INPUT_BYTES)? };
-        ActiveRuntime::acquire(runtime)?.state.vm(vm)?.input(input)
+        let active = ActiveRuntime::acquire(runtime)?;
+        let input = unsafe { bytes(input, active.state.max_terminal_input_bytes() as u64)? };
+        active.state.vm(vm)?.input(input)
     })
 }
 

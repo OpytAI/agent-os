@@ -55,15 +55,13 @@ CHECK_FIELD(mc_host_runtime_options_v1, RUNTIME_OPTIONS, max_compiled_modules,
 CHECK_FIELD(mc_host_runtime_options_v1, RUNTIME_OPTIONS, max_image_bytes, MAX_IMAGE_BYTES);
 CHECK_FIELD(mc_host_runtime_options_v1, RUNTIME_OPTIONS, max_snapshot_handles,
             MAX_SNAPSHOT_HANDLES);
-CHECK_FIELD(mc_host_runtime_options_v1, RUNTIME_OPTIONS, reserved_resource_options,
-            RESERVED_RESOURCE_OPTIONS);
+CHECK_FIELD(mc_host_runtime_options_v1, RUNTIME_OPTIONS, max_plans, MAX_PLANS);
 CHECK_FIELD(mc_host_runtime_options_v1, RUNTIME_OPTIONS, max_operation_result_bytes,
             MAX_OPERATION_RESULT_BYTES);
-CHECK_FIELD(mc_host_runtime_options_v1, RUNTIME_OPTIONS, reserved_result_options,
-            RESERVED_RESULT_OPTIONS);
+CHECK_FIELD(mc_host_runtime_options_v1, RUNTIME_OPTIONS, max_layers, MAX_LAYERS);
 CHECK_FIELD(mc_host_runtime_options_v1, RUNTIME_OPTIONS, max_message_bytes, MAX_MESSAGE_BYTES);
-CHECK_FIELD(mc_host_runtime_options_v1, RUNTIME_OPTIONS, reserved_message_options,
-            RESERVED_MESSAGE_OPTIONS);
+CHECK_FIELD(mc_host_runtime_options_v1, RUNTIME_OPTIONS, max_terminal_input_bytes,
+            MAX_TERMINAL_INPUT_BYTES);
 CHECK_FIELD(mc_host_runtime_options_v1, RUNTIME_OPTIONS, max_effect_event_bytes,
             MAX_EFFECT_EVENT_BYTES);
 CHECK_FIELD(mc_host_runtime_options_v1, RUNTIME_OPTIONS, max_effect_single_response_bytes,

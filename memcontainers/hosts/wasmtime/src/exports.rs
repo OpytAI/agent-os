@@ -124,6 +124,9 @@ impl KernelExports {
     pub(crate) fn require_ctl_mount(&self) -> Result<TypedFunc<(i32, i32, i32), i32>> {
         Self::require(&self.mc_ctl_mount, "mc_ctl_mount")
     }
+    pub(crate) fn require_ctl_mount_invalidate(&self) -> Result<TypedFunc<(i32, i32), i32>> {
+        Self::require(&self.mc_ctl_mount_invalidate, "mc_ctl_mount_invalidate")
+    }
     pub(crate) fn require_ctl_unmount(&self) -> Result<TypedFunc<(i32, i32), i32>> {
         Self::require(&self.mc_ctl_unmount, "mc_ctl_unmount")
     }

@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #define MC_HOST_ABI_MAJOR UINT16_C(1)
-#define MC_HOST_ABI_MINOR UINT16_C(4)
+#define MC_HOST_ABI_MINOR UINT16_C(6)
 #define MC_HOST_LAYOUT_HEADER_SIZE 8
 #define MC_HOST_LAYOUT_HEADER_ALIGN 4
 #define MC_HOST_LAYOUT_HEADER_SIZE_OFFSET 0
@@ -47,11 +47,11 @@
 #define MC_HOST_LAYOUT_RUNTIME_OPTIONS_MAX_COMPILED_MODULES_OFFSET 80
 #define MC_HOST_LAYOUT_RUNTIME_OPTIONS_MAX_IMAGE_BYTES_OFFSET 84
 #define MC_HOST_LAYOUT_RUNTIME_OPTIONS_MAX_SNAPSHOT_HANDLES_OFFSET 88
-#define MC_HOST_LAYOUT_RUNTIME_OPTIONS_RESERVED_RESOURCE_OPTIONS_OFFSET 92
+#define MC_HOST_LAYOUT_RUNTIME_OPTIONS_MAX_PLANS_OFFSET 92
 #define MC_HOST_LAYOUT_RUNTIME_OPTIONS_MAX_OPERATION_RESULT_BYTES_OFFSET 96
-#define MC_HOST_LAYOUT_RUNTIME_OPTIONS_RESERVED_RESULT_OPTIONS_OFFSET 100
+#define MC_HOST_LAYOUT_RUNTIME_OPTIONS_MAX_LAYERS_OFFSET 100
 #define MC_HOST_LAYOUT_RUNTIME_OPTIONS_MAX_MESSAGE_BYTES_OFFSET 104
-#define MC_HOST_LAYOUT_RUNTIME_OPTIONS_RESERVED_MESSAGE_OPTIONS_OFFSET 108
+#define MC_HOST_LAYOUT_RUNTIME_OPTIONS_MAX_TERMINAL_INPUT_BYTES_OFFSET 108
 #define MC_HOST_LAYOUT_RUNTIME_OPTIONS_MAX_EFFECT_EVENT_BYTES_OFFSET 112
 #define MC_HOST_LAYOUT_RUNTIME_OPTIONS_MAX_EFFECT_SINGLE_RESPONSE_BYTES_OFFSET 116
 #define MC_HOST_LAYOUT_LIBRARY_INFO_SIZE 24
@@ -328,6 +328,9 @@
 #define MC_HOST_FEATURE_LIVE_ATTACHMENT UINT64_C(32768)
 #define MC_HOST_FEATURE_REPLAY UINT64_C(65536)
 #define MC_HOST_DEFAULT_MAX_VMS UINT32_C(16)
+#define MC_HOST_DEFAULT_MAX_PLANS UINT32_C(64)
+#define MC_HOST_DEFAULT_MAX_LAYERS UINT32_C(64)
+#define MC_HOST_DEFAULT_MAX_TERMINAL_INPUT_BYTES UINT32_C(16777216)
 #define MC_HOST_DEFAULT_MAX_DRIVE_TICKS UINT32_C(1000)
 #define MC_HOST_DEFAULT_MAX_OUTPUT_BYTES UINT32_C(4194304)
 #define MC_HOST_DEFAULT_MAX_OUTPUT_RECORDS UINT32_C(4096)
@@ -412,6 +415,7 @@
 #define MC_HOST_OP_SERVICE_CALL UINT32_C(15)
 #define MC_HOST_OP_COMMIT_LAYER UINT32_C(16)
 #define MC_HOST_OP_CATALOG_INJECT UINT32_C(17)
+#define MC_HOST_OP_MOUNT_INVALIDATE UINT32_C(18)
 #define MC_HOST_ATTACHMENT_HOST_CALL UINT32_C(1)
 #define MC_HOST_ATTACHMENT_PERSIST UINT32_C(2)
 #define MC_HOST_ATTACHMENT_HTTP_APPLICATION UINT32_C(3)
@@ -445,6 +449,7 @@
 #define MC_HOST_TRANSCRIPT_OPERATION_START UINT32_C(10)
 #define MC_HOST_TRANSCRIPT_OPERATION_CANCEL UINT32_C(11)
 #define MC_HOST_TRANSCRIPT_SNAPSHOT UINT32_C(12)
+#define MC_HOST_TRANSCRIPT_ATTACH_UPDATE UINT32_C(13)
 
 
 /* Portable message codec. Decoded byte views borrow the input frame. */
@@ -1094,6 +1099,7 @@ static inline mc_host_wire_result mc_host_wire_encode_host_call_attachment(const
 typedef struct mc_host_wire_mount_request {
     mc_host_wire_bytes path;
     uint8_t read_only;
+    uint8_t revalidate;
 } mc_host_wire_mount_request;
 static inline mc_host_wire_result mc_host_wire_decode_mount_request(const uint8_t *data, size_t len, mc_host_wire_mount_request *out) {
     if (!out || (len && !data)) return MC_HOST_WIRE_INVALID_ARGUMENT;
@@ -1101,9 +1107,10 @@ static inline mc_host_wire_result mc_host_wire_decode_mount_request(const uint8_
     memset(out, 0, sizeof(*out));
     mc_host_wire_reader r = {data, len, 0, MC_HOST_WIRE_OK};
     if (mc_host_wire_get_u16(&r) != 30 && r.error == MC_HOST_WIRE_OK) return MC_HOST_WIRE_WRONG_MESSAGE;
-    if (mc_host_wire_get_u8(&r) != 1 && r.error == MC_HOST_WIRE_OK) return MC_HOST_WIRE_UNSUPPORTED_VERSION;
+    if (mc_host_wire_get_u8(&r) != 2 && r.error == MC_HOST_WIRE_OK) return MC_HOST_WIRE_UNSUPPORTED_VERSION;
         out->path = mc_host_wire_get_bytes(&r, 1);
         out->read_only = mc_host_wire_get_flag(&r);
+        out->revalidate = mc_host_wire_get_flag(&r);
     if (r.error != MC_HOST_WIRE_OK) return r.error;
     return r.off == r.len ? MC_HOST_WIRE_OK : MC_HOST_WIRE_TRAILING_BYTES;
 }
@@ -1112,10 +1119,12 @@ static inline mc_host_wire_result mc_host_wire_encode_mount_request(const mc_hos
     for (int pass = 0; pass < 2; ++pass) {
         mc_host_wire_writer w = {pass ? data : NULL, capacity, 0, MC_HOST_WIRE_OK};
         mc_host_wire_put_u16(&w, 30);
-        mc_host_wire_put_u8(&w, 1);
+        mc_host_wire_put_u8(&w, 2);
             mc_host_wire_put_bytes(&w, value->path, 1);
             if (value->read_only > 1) return MC_HOST_WIRE_INVALID_PRESENCE;
             mc_host_wire_put_u8(&w, value->read_only);
+            if (value->revalidate > 1) return MC_HOST_WIRE_INVALID_PRESENCE;
+            mc_host_wire_put_u8(&w, value->revalidate);
         if (w.error != MC_HOST_WIRE_OK) return w.error;
         if (w.off > 1048576) return MC_HOST_WIRE_TOO_LARGE;
         if (!pass) { *required = w.off; if (capacity < w.off) return MC_HOST_WIRE_BUFFER_TOO_SMALL; }

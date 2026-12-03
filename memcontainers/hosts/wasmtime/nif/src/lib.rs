@@ -1346,6 +1346,20 @@ fn mount(vm: ResourceArc<Vm>, path: String, read_only: bool) -> NifResult<Atom> 
     Ok(atoms::ok())
 }
 
+#[rustler::nif(name = "mount_revalidating_nif", schedule = "DirtyCpu")]
+fn mount_revalidating(vm: ResourceArc<Vm>, path: String, read_only: bool) -> NifResult<Atom> {
+    vm_lock(&vm)?
+        .mount_revalidating(&path, read_only)
+        .map_err(nif_err)?;
+    Ok(atoms::ok())
+}
+
+#[rustler::nif(name = "mount_invalidate_nif", schedule = "DirtyCpu")]
+fn mount_invalidate(vm: ResourceArc<Vm>, path: String) -> NifResult<Atom> {
+    vm_lock(&vm)?.mount_invalidate(&path).map_err(nif_err)?;
+    Ok(atoms::ok())
+}
+
 #[rustler::nif(name = "unmount_nif", schedule = "DirtyCpu")]
 fn unmount(vm: ResourceArc<Vm>, path: String) -> NifResult<Atom> {
     vm_lock(&vm)?.unmount(&path).map_err(nif_err)?;

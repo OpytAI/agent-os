@@ -92,13 +92,16 @@ typedef struct mc_host_runtime_options_v1 {
     uint32_t max_compiled_modules;
     uint32_t max_image_bytes;
     uint32_t max_snapshot_handles;
-    uint32_t reserved_resource_options;
+    /* Attachment plans open at once. */
+    uint32_t max_plans;
     /* Maximum encoded result of one control operation. */
     uint32_t max_operation_result_bytes;
-    uint32_t reserved_result_options;
+    /* Image layers one VM is created from. */
+    uint32_t max_layers;
     /* Maximum encoded native message frame. Zero selects the default. */
     uint32_t max_message_bytes;
-    uint32_t reserved_message_options;
+    /* Bytes one terminal_input call accepts. */
+    uint32_t max_terminal_input_bytes;
     /* Per-event and per-response limits, separate from aggregate queue limits. */
     uint32_t max_effect_event_bytes;
     uint32_t max_effect_single_response_bytes;
@@ -427,7 +430,8 @@ typedef struct mc_host_effect_api_v1 {
     /* A DETERMINISTIC VM records every input in the order it took effect:
      * effect requests as the application takes them, responses, acknowledgements
      * and releases, WebSocket input, ambient inputs set at a drive, terminal
-     * input, operation starts and cancels, and a marker at each snapshot. An
+     * input, operation starts and cancels, a marker at each snapshot, and the
+     * attachment identities after each vm_attach_update. An
      * entry is recorded when the call it describes succeeds; a call that would
      * overflow the log is refused first. The byte limit is max_effect_bytes +
      * max_effect_response_bytes. Records can contain application data.
@@ -450,8 +454,9 @@ typedef struct mc_host_effect_api_v1 {
      * out_operation, which is zero otherwise. REPLAY_DIVERGED means the guest
      * did not repeat the recording. WOULD_BLOCK means the VM cannot tick until
      * the caller drains its output; nothing was applied, so call again with the
-     * same entry. Do not take effects from this VM while replaying it. Changes
-     * to attachments are not recorded; repeat them at the tick they were made. */
+     * same entry. Do not take effects from this VM while replaying it. An
+     * ATTACH_UPDATE entry only brings the VM to its tick: a plan holds host
+     * objects, so call vm_attach_update yourself before the next entry. */
     mc_host_result_t(MC_HOST_CALL *transcript_replay)(mc_host_runtime_t, mc_host_handle_t,
                                                       mc_host_bytes_v1, mc_host_handle_t *,
                                                       mc_host_error_v1 *);

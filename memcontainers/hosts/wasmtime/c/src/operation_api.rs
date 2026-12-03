@@ -11,7 +11,7 @@ use embedder_rust::{
 };
 use host::ControlRetryAction;
 
-use super::resources::RuntimeState;
+use super::resources::{MountAction, RuntimeState};
 use super::vm_api::{bytes, copy_output, output_size};
 use super::*;
 
@@ -118,21 +118,24 @@ pub(super) fn start_frame(state: &RuntimeState, vm: u64, frame: &[u8]) -> Result
             .map_err(|_| contract::MC_HOST_INVALID_ARGUMENT)?;
             state.start_catalog(vm, update)?
         }
-        contract::MC_HOST_OP_MOUNT | contract::MC_HOST_OP_UNMOUNT => {
+        contract::MC_HOST_OP_MOUNT
+        | contract::MC_HOST_OP_UNMOUNT
+        | contract::MC_HOST_OP_MOUNT_INVALIDATE => {
             let request = MountRequest::decode(&envelope.payload)
                 .map_err(|_| contract::MC_HOST_INVALID_ARGUMENT)?;
-            if envelope.kind == contract::MC_HOST_OP_UNMOUNT && request.read_only {
+            let action = if envelope.kind == contract::MC_HOST_OP_MOUNT {
+                MountAction::Mount {
+                    read_only: request.read_only,
+                    revalidate: request.revalidate,
+                }
+            } else if request.read_only || request.revalidate {
                 return Err(contract::MC_HOST_INVALID_ARGUMENT);
-            }
-            state.start_mount(
-                vm,
-                &request.path,
-                if envelope.kind == contract::MC_HOST_OP_MOUNT {
-                    Some(request.read_only)
-                } else {
-                    None
-                },
-            )?
+            } else if envelope.kind == contract::MC_HOST_OP_UNMOUNT {
+                MountAction::Unmount
+            } else {
+                MountAction::Invalidate
+            };
+            state.start_mount(vm, &request.path, action)?
         }
         contract::MC_HOST_OP_COMMIT_LAYER => {
             if !envelope.payload.is_empty() {

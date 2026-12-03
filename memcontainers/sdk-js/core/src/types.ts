@@ -363,6 +363,10 @@ export interface MountSpec {
   /** Mount read-only (the kernel rejects writes). Defaults to `driver.readOnly`,
    *  else false. A read-only corpus + no `net` = read-but-can't-exfiltrate. */
   readOnly?: boolean;
+  /** Set this for a driver whose files change behind the mount. The kernel then
+   *  trusts what it has learned only for directories on the way to a path, and
+   *  asks the driver about everything else. Defaults to false. */
+  revalidate?: boolean;
 }
 
 /** A network egress prompt raised to {@link CreateOptions.onPermission}. Resolve it exactly once with

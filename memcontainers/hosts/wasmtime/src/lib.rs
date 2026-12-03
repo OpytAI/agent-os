@@ -2254,14 +2254,47 @@ impl KernelHost {
     /// name equal to `path`). `read_only` mounts it read-only. Visible to every subsequent
     /// `exec` and to the structured fs ops.
     pub fn mount(&mut self, path: &str, read_only: bool) -> Result<()> {
+        self.mount_flags(path, read_only, false)
+    }
+
+    /// Mount a driver whose files change behind the mount. The kernel then trusts
+    /// what it has learned only for directories on the way to a path, and asks the
+    /// driver about everything else. Call [`Self::mount_invalidate`] when files change.
+    pub fn mount_revalidating(&mut self, path: &str, read_only: bool) -> Result<()> {
+        self.mount_flags(path, read_only, true)
+    }
+
+    fn mount_flags(&mut self, path: &str, read_only: bool, revalidate: bool) -> Result<()> {
         let f = self.exports.require_ctl_mount()?;
         self.ctl_put(path.as_bytes())?;
+        let mut flags = 0;
+        if read_only {
+            flags |= constants_rust::MOUNT_FLAG_READ_ONLY as i32;
+        }
+        if revalidate {
+            flags |= constants_rust::MOUNT_FLAG_REVALIDATE as i32;
+        }
         let n = wt(
-            f.call(&mut self.store, (0, path.len() as i32, read_only as i32)),
+            f.call(&mut self.store, (0, path.len() as i32, flags)),
             "mc_ctl_mount",
         )?;
         if n < 0 {
             return Err(ctl_err("mount", path, n));
+        }
+        Ok(())
+    }
+
+    /// Forget the metadata the kernel learned for `path` and everything beneath it,
+    /// in the host-backed mount that holds it.
+    pub fn mount_invalidate(&mut self, path: &str) -> Result<()> {
+        let f = self.exports.require_ctl_mount_invalidate()?;
+        self.ctl_put(path.as_bytes())?;
+        let n = wt(
+            f.call(&mut self.store, (0, path.len() as i32)),
+            "mc_ctl_mount_invalidate",
+        )?;
+        if n < 0 {
+            return Err(ctl_err("mount_invalidate", path, n));
         }
         Ok(())
     }

@@ -659,6 +659,68 @@ async function main(): Promise<void> {
     }
   }
 
+  // A driver whose files change behind the mount. What the kernel learned about a
+  // path is not proof of what is there now: an ordinary mount keeps trusting it
+  // until told, and a revalidating mount asks the driver.
+  {
+    let xIsDirectory = false;
+    const fresh = new TextEncoder().encode("fresh\n");
+    const missing = (path: string) =>
+      Object.assign(new Error(`missing ${path}`), { code: "ENOENT" });
+    const driver: Driver = {
+      readOnly: true,
+      async open(path) {
+        if (xIsDirectory && path === "/x/y") return fresh;
+        if (!xIsDirectory && path === "/x") return new TextEncoder().encode("stale\n");
+        throw missing(path);
+      },
+      async stat(path) {
+        if (path === "/" || path === "." || path === "") return { kind: "dir", size: 0 };
+        if (path === "/x") {
+          return xIsDirectory ? { kind: "dir", size: 0 } : { kind: "file", size: 6 };
+        }
+        if (xIsDirectory && path === "/x/y") return { kind: "file", size: fresh.length };
+        throw missing(path);
+      },
+      async readdir(path) {
+        if (xIsDirectory && path === "/x") return [{ name: "y", kind: "file" }];
+        return [{ name: "x", kind: xIsDirectory ? "dir" : "file" }];
+      },
+    };
+    for (const revalidate of [false, true]) {
+      xIsDirectory = false;
+      const changing = await mc.create({
+        kernel,
+        image,
+        mounts: [{ path: "/changing", driver, readOnly: true, revalidate }],
+      });
+      try {
+        const learned = await changing.exec("test -f /changing/x && echo learned");
+        if (!learned.stdout.includes("learned")) {
+          throw new Error(`mount did not report x as a file: ${JSON.stringify(learned)}`);
+        }
+        xIsDirectory = true;
+        const read = "cat /changing/x/y 2>/dev/null; echo";
+        const first = await changing.exec(read);
+        if (first.stdout.includes("fresh") !== revalidate) {
+          throw new Error(
+            `revalidate=${revalidate}: unexpected view of the changed driver: ${JSON.stringify(first)}`,
+          );
+        }
+        if (!revalidate) {
+          await changing.invalidateMount("/changing/x");
+          const second = await changing.exec(read);
+          if (!second.stdout.includes("fresh")) {
+            throw new Error(`invalidateMount did not reach the driver: ${JSON.stringify(second)}`);
+          }
+        }
+      } finally {
+        await changing.close();
+      }
+    }
+    console.log("phase: mount revalidation and invalidation OK");
+  }
+
   // A caller-declared generic mount must not collide with a git engine path.
   // Silent skip of gitfs while retaining the engine is not valid mount policy.
   {

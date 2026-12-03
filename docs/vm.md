@@ -33,6 +33,7 @@ fork policy rather than being serialized into a snapshot. See [Sidecars](./sidec
 | `cron(schedule, action, options?)` | `CronHandle`                  | Start a client-resident schedule                 |
 | `tool(definitionOrList)`           | `Promise<void>`               | Add or replace live host tools                   |
 | `mount(path, driver, options?)`    | `Promise<void>`               | Attach a host filesystem                         |
+| `invalidateMount(path)`            | `Promise<void>`               | Forget what the kernel learned about a mount     |
 | `unmount(path)`                    | `Promise<void>`               | Detach a host filesystem                         |
 | `snapshot(options?)`               | `Promise<Uint8Array>`         | Capture full or incremental VM state             |
 | `pinBase()`                        | `Promise<string>`             | Embedded only: pin a full MCSN baseline epoch    |
@@ -69,6 +70,18 @@ await vm.mount("/mnt/data", driver, { readOnly: true });
 
 Remote mounts are relayed over the per-VM control socket; the JavaScript process must remain connected.
 See [Mounts and drivers](./mounts-drivers.md).
+
+## `vm.invalidateMount(path)`
+
+Tells the VM that a mounted driver's files changed. The kernel forgets what it learned for the path
+and everything beneath it, and asks the driver again:
+
+```js
+await vm.invalidateMount("/mnt/data/reports");
+```
+
+A mount made with `{ revalidate: true }` needs this less often. See
+[Mounts and drivers](./mounts-drivers.md#drivers-whose-files-change-behind-the-mount).
 
 ## `vm.unmount(path)`
 

@@ -1137,6 +1137,29 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/DetachMount"
+  "/v1/vms/{id}/mounts/invalidate":
+    post:
+      operationId: "post_v1_vms_id_mounts_invalidate"
+      summary: "Forget what the kernel learned for a guest path and everything beneath it in its mount. Call it when the driver's files changed behind the mount."
+      parameters:
+        - name: "id"
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/InvalidateMount"
+      responses:
+        "200":
+          description: "OK"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InvalidateMount"
 components:
   securitySchemes:
     bearerAuth:
@@ -2133,6 +2156,18 @@ components:
         "source":
           type: string
           x-agentos-type: "MountSource"
+        "readOnly":
+          type: boolean
+        "revalidate":
+          type: boolean
+    "InvalidateMount":
+      type: object
+      required:
+        - "path"
+      properties:
+        "path":
+          type: string
+          x-agentos-type: "Path"
     "DetachMount":
       type: object
       properties:

@@ -134,6 +134,8 @@ pub const MOUNT_OP_UNLINK: u32 = 3;
 pub const MOUNT_OP_RENAME: u32 = 4;
 pub const MOUNT_OP_STAT: u32 = 5;
 pub const MOUNT_OP_WRITE: u32 = 6;
+pub const MOUNT_FLAG_READ_ONLY: u32 = 1;
+pub const MOUNT_FLAG_REVALIDATE: u32 = 2;
 
 // persist-op
 pub const PERSIST_OP_GET: u32 = 1;

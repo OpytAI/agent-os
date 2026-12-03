@@ -447,15 +447,29 @@ defmodule AgentOS.Vm do
 
   def mount(server, path, opts) when is_binary(path) do
     read_only = Keyword.get(opts, :read_only, false)
+    revalidate = Keyword.get(opts, :revalidate, false)
 
-    if is_boolean(read_only) do
-      GenServer.call(server, {:mount, path, read_only}, timeout(opts))
+    if is_boolean(read_only) and is_boolean(revalidate) do
+      GenServer.call(server, {:mount, path, read_only, revalidate}, timeout(opts))
     else
-      {:error, "mount read_only option must be a boolean"}
+      {:error, "mount read_only and revalidate options must be booleans"}
     end
   end
 
   def mount(_server, _path, _opts), do: {:error, "mount expects a binary path"}
+
+  @doc """
+  Forget what the kernel learned for `path` and everything beneath it in the
+  host-backed mount that holds it. Call it when the driver's files changed.
+  """
+  @spec mount_invalidate(server(), String.t(), keyword()) :: :ok | {:error, Nif.reason()}
+  def mount_invalidate(server, path, opts \\ [])
+
+  def mount_invalidate(server, path, opts) when is_binary(path),
+    do: GenServer.call(server, {:mount_invalidate, path}, timeout(opts))
+
+  def mount_invalidate(_server, _path, _opts),
+    do: {:error, "mount_invalidate expects a binary path"}
 
   @doc "Unmount a host-backed filesystem driver through the control channel."
   @spec unmount(server(), String.t(), keyword()) :: :ok | {:error, Nif.reason()}
@@ -1005,8 +1019,16 @@ defmodule AgentOS.Vm do
     {:reply, Nif.symlink(state.nif, target, link), touch(state)}
   end
 
-  def handle_call({:mount, path, read_only}, _from, state) do
+  def handle_call({:mount, path, read_only, false}, _from, state) do
     {:reply, Nif.mount(state.nif, path, read_only), touch(state)}
+  end
+
+  def handle_call({:mount, path, read_only, true}, _from, state) do
+    {:reply, Nif.mount_revalidating(state.nif, path, read_only), touch(state)}
+  end
+
+  def handle_call({:mount_invalidate, path}, _from, state) do
+    {:reply, Nif.mount_invalidate(state.nif, path), touch(state)}
   end
 
   def handle_call({:unmount, path}, _from, state) do
@@ -1335,8 +1357,11 @@ defmodule AgentOS.Vm do
 
   defp compiler_mem_ceiling(opts) do
     case Keyword.get(opts, :contract) do
-      {_tier, budget, _fuel} when is_integer(budget) and budget > 0 -> min(budget * 1024 * 1024, @hard_mem)
-      _other -> @hard_mem
+      {_tier, budget, _fuel} when is_integer(budget) and budget > 0 ->
+        min(budget * 1024 * 1024, @hard_mem)
+
+      _other ->
+        @hard_mem
     end
   end
 
@@ -1410,6 +1435,7 @@ defmodule AgentOS.Vm do
     case AgentOS.GitEngine.start(engine_opts) do
       {:ok, pid} ->
         ref = Process.monitor(pid)
+
         case Nif.mount(state.nif, mount_path, read_only) do
           :ok ->
             engines =
@@ -1724,6 +1750,7 @@ defmodule AgentOS.Vm do
       case {selected, mounts} do
         {mount, _} when is_binary(mount) ->
           mount = normalize_git_mount_path(mount)
+
           case git_engine_pid(state, mount) do
             {:ok, pid} -> {:ok, pid, mount}
             :error -> {:error, :unknown_git_mount}
@@ -1859,7 +1886,11 @@ defmodule AgentOS.Vm do
       connections: state.git_connections || [],
       policies: state.git_policies || []
     ]
-    |> then(fn opts -> if is_map(state.git_identity), do: Keyword.put(opts, :identity, state.git_identity), else: opts end)
+    |> then(fn opts ->
+      if is_map(state.git_identity),
+        do: Keyword.put(opts, :identity, state.git_identity),
+        else: opts
+    end)
     |> then(fn opts ->
       case state.git_http_effect do
         fun when is_function(fun, 3) ->

@@ -709,6 +709,7 @@ pub const CONTROL_EXPORTS: &[&str] = &[
     "mc_ctl_chmod",
     "mc_ctl_symlink",
     "mc_ctl_mount",
+    "mc_ctl_mount_invalidate",
     "mc_ctl_unmount",
     "mc_ctl_exec_start",
     "mc_ctl_exec_poll",
@@ -747,7 +748,8 @@ macro_rules! mc_control_table {
         mc_ctl_unlink => Unlink (path_ptr: u32, path_len: u32) [i32];
         mc_ctl_chmod => Chmod (path_ptr: u32, path_len: u32, mode: u32) [i32];
         mc_ctl_symlink => Symlink (target_ptr: u32, target_len: u32, link_ptr: u32, link_len: u32) [i32];
-        mc_ctl_mount => Mount (path_ptr: u32, path_len: u32, read_only: i32) [i32];
+        mc_ctl_mount => Mount (path_ptr: u32, path_len: u32, flags: i32) [i32];
+        mc_ctl_mount_invalidate => MountInvalidate (path_ptr: u32, path_len: u32) [i32];
         mc_ctl_unmount => Unmount (path_ptr: u32, path_len: u32) [i32];
         mc_ctl_exec_start => ExecStart (request_len: u32) [i32];
         mc_ctl_exec_poll => ExecPoll (job_id: u32) [i32];

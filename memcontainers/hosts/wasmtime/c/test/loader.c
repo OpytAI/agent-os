@@ -125,6 +125,9 @@ int main(int argc, char **argv) {
     options.known.max_compiled_modules = UINT32_MAX;
     options.known.max_image_bytes = UINT32_MAX;
     options.known.max_snapshot_handles = UINT32_MAX;
+    options.known.max_plans = UINT32_MAX;
+    options.known.max_layers = UINT32_MAX;
+    options.known.max_terminal_input_bytes = UINT32_MAX;
     need(api.runtime_create(&options.known, &runtime, NULL) == MC_HOST_OK && runtime != 0,
          "accept application-chosen counts and quotas of any size");
     need(api.runtime_close(runtime, NULL) == MC_HOST_OK, "close wide-limit runtime");
@@ -146,6 +149,9 @@ int main(int argc, char **argv) {
     options.known.max_compiled_modules = 0;
     options.known.max_image_bytes = 0;
     options.known.max_snapshot_handles = 0;
+    options.known.max_plans = 0;
+    options.known.max_layers = 0;
+    options.known.max_terminal_input_bytes = 0;
     options.known.max_operation_result_bytes = MC_HOST_HARD_MAX_OPERATION_RESULT_BYTES + 1;
     need(api.runtime_create(&options.known, &runtime, NULL) == MC_HOST_RESOURCE_LIMIT &&
              runtime == 0,
@@ -175,21 +181,6 @@ int main(int argc, char **argv) {
              runtime == 0,
          "reject per-response limit above hard cap");
     options.known.max_effect_single_response_bytes = 0;
-    options.known.reserved_message_options = 1;
-    need(api.runtime_create(&options.known, &runtime, NULL) == MC_HOST_INVALID_ARGUMENT &&
-             runtime == 0,
-         "reject nonzero reserved message option");
-    options.known.reserved_message_options = 0;
-    options.known.reserved_result_options = 1;
-    need(api.runtime_create(&options.known, &runtime, NULL) == MC_HOST_INVALID_ARGUMENT &&
-             runtime == 0,
-         "reject nonzero reserved result option");
-    options.known.reserved_result_options = 0;
-    options.known.reserved_resource_options = 1;
-    need(api.runtime_create(&options.known, &runtime, NULL) == MC_HOST_INVALID_ARGUMENT &&
-             runtime == 0,
-         "reject nonzero reserved runtime option");
-    options.known.reserved_resource_options = 0;
     options.known.header.size = sizeof(options);
     options.known.wake_user_data = &runtime;
     need(api.runtime_create(&options.known, &runtime, NULL) == MC_HOST_INVALID_ARGUMENT &&

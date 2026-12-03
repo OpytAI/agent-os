@@ -16,6 +16,8 @@ import {
   EXEC_MODE_DIRECT,
   EXEC_MODE_SHELL,
   MAX_WORKERS,
+  MOUNT_FLAG_READ_ONLY,
+  MOUNT_FLAG_REVALIDATE,
   TICK_RUNNABLE,
   TICK_WAITING,
 } from "@mc/contracts/constants";
@@ -978,13 +980,25 @@ export class KernelHost {
   }
 
   /** Mount a host-backed driver at `path` (the driver is reached over `mc_host_call` under a handler
-   *  name equal to `path`). `readOnly` mounts it read-only. Visible to every subsequent `exec`/
-   *  `session` and to `vm.fs.*`. */
-  mount(path: string, readOnly: boolean): void {
+   *  name equal to `path`). `readOnly` mounts it read-only. `revalidate` is for a driver whose
+   *  files change behind the mount: the kernel then trusts what it has learned only for
+   *  directories on the way to a path. Visible to every subsequent `exec`/`session` and to
+   *  `vm.fs.*`. */
+  mount(path: string, readOnly: boolean, revalidate = false): void {
     const f = this.ctlFn(this.exports.mc_ctl_mount, "mc_ctl_mount");
     const p = enc(path);
     this.ctlPut(p);
-    ctlCheck("mount", path, f(0, p.length, readOnly ? 1 : 0));
+    const flags = (readOnly ? MOUNT_FLAG_READ_ONLY : 0) | (revalidate ? MOUNT_FLAG_REVALIDATE : 0);
+    ctlCheck("mount", path, f(0, p.length, flags));
+  }
+
+  /** Forget the metadata the kernel learned for `path` and everything beneath it, in the
+   *  host-backed mount that holds it. */
+  mountInvalidate(path: string): void {
+    const f = this.ctlFn(this.exports.mc_ctl_mount_invalidate, "mc_ctl_mount_invalidate");
+    const p = enc(path);
+    this.ctlPut(p);
+    ctlCheck("mount_invalidate", path, f(0, p.length));
   }
 
   /** Unmount a host-backed mount at `path`. */

@@ -23,6 +23,32 @@ await vm.unmount("/mnt/data");
 Mount paths must be absolute; `/mnt/...` is the convention. `readOnly` defaults to
 `driver.readOnly`, then `false`.
 
+## Drivers whose files change behind the mount
+
+The kernel remembers what a driver tells it about a path, and uses that to walk paths without
+asking again. That is right when the mount is the only writer. When something else changes the
+driver's files, what the kernel remembers can be wrong: a path it remembers as a file may now be a
+directory.
+
+Tell the kernel when files change:
+
+```js
+await vm.invalidateMount("/mnt/data/reports");
+```
+
+It forgets what it learned for that path and everything beneath it, and asks the driver again. The
+path is a guest path: a mount point, or anything inside one.
+
+Or mount with `revalidate`, and the kernel trusts what it has learned only for the directories on
+the way to a path:
+
+```js
+await vm.mount("/mnt/data", driver, { revalidate: true });
+```
+
+`revalidate` costs a driver call where an ordinary mount would answer from memory. Use it when
+you cannot know when the files change.
+
 The VM records live mounts privately. A fork reattaches mounts present at fork time; a mount removed
 with `unmount()` is not inherited. The driver object remains application-owned and is retained by
 reference.

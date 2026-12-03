@@ -6,7 +6,7 @@
 // Layout entries are the stable v1 manifest for the public C declarations and
 // their Rust FFI mirrors. Generated constants are checked by both compilers.
 
-abi-version major=1 minor=4
+abi-version major=1 minor=6
 
 layout "HEADER" size=8 align=4 {
   offset "size" value=0
@@ -48,11 +48,11 @@ layout "RUNTIME_OPTIONS" size=120 align=8 {
   offset "max_compiled_modules" value=80
   offset "max_image_bytes" value=84
   offset "max_snapshot_handles" value=88
-  offset "reserved_resource_options" value=92
+  offset "max_plans" value=92
   offset "max_operation_result_bytes" value=96
-  offset "reserved_result_options" value=100
+  offset "max_layers" value=100
   offset "max_message_bytes" value=104
-  offset "reserved_message_options" value=108
+  offset "max_terminal_input_bytes" value=108
   offset "max_effect_event_bytes" value=112
   offset "max_effect_single_response_bytes" value=116
 }
@@ -332,6 +332,9 @@ constant "MC_HOST_FEATURE_NATIVE_CONNECTION" value=16384 type="u64"
 constant "MC_HOST_FEATURE_LIVE_ATTACHMENT" value=32768 type="u64"
 constant "MC_HOST_FEATURE_REPLAY" value=65536 type="u64"
 constant "MC_HOST_DEFAULT_MAX_VMS" value=16 type="u32"
+constant "MC_HOST_DEFAULT_MAX_PLANS" value=64 type="u32"
+constant "MC_HOST_DEFAULT_MAX_LAYERS" value=64 type="u32"
+constant "MC_HOST_DEFAULT_MAX_TERMINAL_INPUT_BYTES" value=16777216 type="u32"
 constant "MC_HOST_DEFAULT_MAX_DRIVE_TICKS" value=1000 type="u32"
 constant "MC_HOST_DEFAULT_MAX_OUTPUT_BYTES" value=4194304 type="u32"
 constant "MC_HOST_DEFAULT_MAX_OUTPUT_RECORDS" value=4096 type="u32"
@@ -418,6 +421,7 @@ constant "MC_HOST_OP_AUTOCOMPLETE" value=14 type="u32"
 constant "MC_HOST_OP_SERVICE_CALL" value=15 type="u32"
 constant "MC_HOST_OP_COMMIT_LAYER" value=16 type="u32"
 constant "MC_HOST_OP_CATALOG_INJECT" value=17 type="u32"
+constant "MC_HOST_OP_MOUNT_INVALIDATE" value=18 type="u32"
 
 constant "MC_HOST_ATTACHMENT_HOST_CALL" value=1 type="u32"
 constant "MC_HOST_ATTACHMENT_PERSIST" value=2 type="u32"
@@ -511,10 +515,11 @@ message "HostCallAttachment" id=29 version=1 max-bytes=1048576 {
   doc "One application-provided host-call route and its non-secret stable identity."
 }
 
-message "MountRequest" id=30 version=1 max-bytes=1048576 {
+message "MountRequest" id=30 version=2 max-bytes=1048576 {
   field "path" type="str"
   field "read_only" type="bool"
-  doc "Mount a plan-registered host-call driver at its own path."
+  field "revalidate" type="bool"
+  doc "MOUNT a plan-registered host-call driver at its own path; `revalidate` is for a driver whose files change behind the mount. UNMOUNT that path. MOUNT_INVALIDATE forgets what the kernel learned for `path` and everything beneath it; both flags are false for these two."
 }
 
 message "HostCallEvent" id=31 version=1 max-bytes=4194304 {
@@ -691,6 +696,7 @@ constant "MC_HOST_TRANSCRIPT_TERMINAL_RESIZE" value=9 type="u32"
 constant "MC_HOST_TRANSCRIPT_OPERATION_START" value=10 type="u32"
 constant "MC_HOST_TRANSCRIPT_OPERATION_CANCEL" value=11 type="u32"
 constant "MC_HOST_TRANSCRIPT_SNAPSHOT" value=12 type="u32"
+constant "MC_HOST_TRANSCRIPT_ATTACH_UPDATE" value=13 type="u32"
 
 message "EffectTranscriptEntry" id=56 version=2 max-bytes=18874624 {
   field "sequence" type="i64"

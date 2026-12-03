@@ -134,6 +134,8 @@ defmodule AgentOS.Contracts.Constants do
   def mount_op_rename, do: 4
   def mount_op_stat, do: 5
   def mount_op_write, do: 6
+  def mount_flag_read_only, do: 1
+  def mount_flag_revalidate, do: 2
 
   # persist-op
   def persist_op_get, do: 1

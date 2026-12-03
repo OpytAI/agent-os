@@ -424,6 +424,24 @@ defmodule AgentOS.Host.Nif do
   def mount(_vm, _path, _read_only),
     do: {:error, "mount expects a binary path and boolean read_only"}
 
+  @doc """
+  Mount a driver whose files change behind the mount. The kernel then trusts what
+  it has learned only for directories on the way to a path.
+  """
+  @spec mount_revalidating(vm(), String.t(), boolean()) :: :ok | {:error, reason()}
+  def mount_revalidating(vm, path, read_only \\ false)
+
+  def mount_revalidating(vm, path, read_only) when is_binary(path) and is_boolean(read_only),
+    do: mount_revalidating_nif(vm, path, read_only)
+
+  def mount_revalidating(_vm, _path, _read_only),
+    do: {:error, "mount_revalidating expects a binary path and boolean read_only"}
+
+  @doc "Forget what the kernel learned for path and everything beneath it in its mount."
+  @spec mount_invalidate(vm(), String.t()) :: :ok | {:error, reason()}
+  def mount_invalidate(vm, path) when is_binary(path), do: mount_invalidate_nif(vm, path)
+  def mount_invalidate(_vm, _path), do: {:error, "mount_invalidate expects a binary path"}
+
   @doc "Unmount a host-backed filesystem driver at path."
   @spec unmount(vm(), String.t()) :: :ok | {:error, reason()}
   def unmount(vm, path) when is_binary(path), do: unmount_nif(vm, path)
@@ -593,9 +611,7 @@ defmodule AgentOS.Host.Nif do
   end
 
   def inject_catalog(_vm, _connections, _tools, _host_tools, _generation),
-    do:
-      {:error,
-       "inject_catalog expects vm, connections, tools, host_tools, and generation"}
+    do: {:error, "inject_catalog expects vm, connections, tools, host_tools, and generation"}
 
   @doc "Drain the next outbound egress relay event, if any."
   @spec relay_next(vm()) :: {:ok, relay_event() | nil} | {:error, reason()}
@@ -837,6 +853,12 @@ defmodule AgentOS.Host.Nif do
 
   @doc false
   def mount_nif(_vm, _path, _read_only), do: nif_not_loaded()
+
+  @doc false
+  def mount_revalidating_nif(_vm, _path, _read_only), do: nif_not_loaded()
+
+  @doc false
+  def mount_invalidate_nif(_vm, _path), do: nif_not_loaded()
 
   @doc false
   def unmount_nif(_vm, _path), do: nif_not_loaded()

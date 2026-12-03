@@ -71,8 +71,11 @@ export interface Backend {
   tool(def: ToolDefinition): void;
   unregisterTool(name: string): void;
   serviceCall(name: string, req: Uint8Array): Promise<Uint8Array>;
-  /** Install a host-backed driver at `path` (read-only if `readOnly`). */
-  mount(path: string, driver: Driver, readOnly: boolean): Promise<void>;
+  /** Install a host-backed driver at `path` (read-only if `readOnly`). `revalidate` is
+   *  for a driver whose files change behind the mount. */
+  mount(path: string, driver: Driver, readOnly: boolean, revalidate?: boolean): Promise<void>;
+  /** Forget what the kernel learned for `path` and everything beneath it in its mount. */
+  invalidateMount(path: string): Promise<void>;
   /** Remove a host-backed mount at `path`. */
   unmount(path: string): Promise<void>;
   shell(): Shell;

@@ -101,11 +101,11 @@ struct RuntimeOptions {
     max_compiled_modules: u32,
     max_image_bytes: u32,
     max_snapshot_handles: u32,
-    reserved_resource_options: u32,
+    max_plans: u32,
     max_operation_result_bytes: u32,
-    reserved_result_options: u32,
+    max_layers: u32,
     max_message_bytes: u32,
-    reserved_message_options: u32,
+    max_terminal_input_bytes: u32,
     max_effect_event_bytes: u32,
     max_effect_single_response_bytes: u32,
 }
@@ -545,24 +545,24 @@ const _: () = {
             == contract::MC_HOST_LAYOUT_RUNTIME_OPTIONS_MAX_SNAPSHOT_HANDLES_OFFSET
     );
     assert!(
-        offset_of!(RuntimeOptions, reserved_resource_options)
-            == contract::MC_HOST_LAYOUT_RUNTIME_OPTIONS_RESERVED_RESOURCE_OPTIONS_OFFSET
+        offset_of!(RuntimeOptions, max_plans)
+            == contract::MC_HOST_LAYOUT_RUNTIME_OPTIONS_MAX_PLANS_OFFSET
     );
     assert!(
         offset_of!(RuntimeOptions, max_operation_result_bytes)
             == contract::MC_HOST_LAYOUT_RUNTIME_OPTIONS_MAX_OPERATION_RESULT_BYTES_OFFSET
     );
     assert!(
-        offset_of!(RuntimeOptions, reserved_result_options)
-            == contract::MC_HOST_LAYOUT_RUNTIME_OPTIONS_RESERVED_RESULT_OPTIONS_OFFSET
+        offset_of!(RuntimeOptions, max_layers)
+            == contract::MC_HOST_LAYOUT_RUNTIME_OPTIONS_MAX_LAYERS_OFFSET
     );
     assert!(
         offset_of!(RuntimeOptions, max_message_bytes)
             == contract::MC_HOST_LAYOUT_RUNTIME_OPTIONS_MAX_MESSAGE_BYTES_OFFSET
     );
     assert!(
-        offset_of!(RuntimeOptions, reserved_message_options)
-            == contract::MC_HOST_LAYOUT_RUNTIME_OPTIONS_RESERVED_MESSAGE_OPTIONS_OFFSET
+        offset_of!(RuntimeOptions, max_terminal_input_bytes)
+            == contract::MC_HOST_LAYOUT_RUNTIME_OPTIONS_MAX_TERMINAL_INPUT_BYTES_OFFSET
     );
     assert!(
         offset_of!(RuntimeOptions, max_effect_event_bytes)
@@ -1322,7 +1322,7 @@ fn ranges_overlap(a: usize, a_len: usize, b: usize, b_len: usize) -> bool {
 unsafe fn validate_options(options: *const RuntimeOptions) -> Result<RuntimeLimits, ResultCode> {
     if options.is_null() {
         return RuntimeLimits::new(
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, None, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, None, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         );
     }
     if (options as usize) % align_of::<Header>() != 0 {
@@ -1338,7 +1338,7 @@ unsafe fn validate_options(options: *const RuntimeOptions) -> Result<RuntimeLimi
     }
     if header.size as usize == size_of::<Header>() {
         return RuntimeLimits::new(
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, None, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, None, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         );
     }
     let tail_len = (header.size as usize).saturating_sub(size_of::<RuntimeOptions>());
@@ -1357,11 +1357,7 @@ unsafe fn validate_options(options: *const RuntimeOptions) -> Result<RuntimeLimi
         return Err(contract::MC_HOST_INVALID_ARGUMENT);
     }
     let options = unsafe { ptr::read(options) };
-    if options.reserved_resource_options != 0
-        || options.reserved_result_options != 0
-        || options.reserved_message_options != 0
-        || (options.wake.is_none() && !options.wake_user_data.is_null())
-    {
+    if options.wake.is_none() && !options.wake_user_data.is_null() {
         return Err(contract::MC_HOST_INVALID_ARGUMENT);
     }
     RuntimeLimits::new(
@@ -1388,6 +1384,9 @@ unsafe fn validate_options(options: *const RuntimeOptions) -> Result<RuntimeLimi
         options.max_message_bytes,
         options.max_effect_event_bytes,
         options.max_effect_single_response_bytes,
+        options.max_plans,
+        options.max_layers,
+        options.max_terminal_input_bytes,
     )
 }
 

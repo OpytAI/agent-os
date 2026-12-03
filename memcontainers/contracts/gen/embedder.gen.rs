@@ -50,6 +50,9 @@ pub const MC_HOST_FEATURE_NATIVE_CONNECTION: u64 = 16384;
 pub const MC_HOST_FEATURE_LIVE_ATTACHMENT: u64 = 32768;
 pub const MC_HOST_FEATURE_REPLAY: u64 = 65536;
 pub const MC_HOST_DEFAULT_MAX_VMS: u32 = 16;
+pub const MC_HOST_DEFAULT_MAX_PLANS: u32 = 64;
+pub const MC_HOST_DEFAULT_MAX_LAYERS: u32 = 64;
+pub const MC_HOST_DEFAULT_MAX_TERMINAL_INPUT_BYTES: u32 = 16777216;
 pub const MC_HOST_DEFAULT_MAX_DRIVE_TICKS: u32 = 1000;
 pub const MC_HOST_DEFAULT_MAX_OUTPUT_BYTES: u32 = 4194304;
 pub const MC_HOST_DEFAULT_MAX_OUTPUT_RECORDS: u32 = 4096;
@@ -134,6 +137,7 @@ pub const MC_HOST_OP_AUTOCOMPLETE: u32 = 14;
 pub const MC_HOST_OP_SERVICE_CALL: u32 = 15;
 pub const MC_HOST_OP_COMMIT_LAYER: u32 = 16;
 pub const MC_HOST_OP_CATALOG_INJECT: u32 = 17;
+pub const MC_HOST_OP_MOUNT_INVALIDATE: u32 = 18;
 pub const MC_HOST_ATTACHMENT_HOST_CALL: u32 = 1;
 pub const MC_HOST_ATTACHMENT_PERSIST: u32 = 2;
 pub const MC_HOST_ATTACHMENT_HTTP_APPLICATION: u32 = 3;
@@ -167,6 +171,7 @@ pub const MC_HOST_TRANSCRIPT_TERMINAL_RESIZE: u32 = 9;
 pub const MC_HOST_TRANSCRIPT_OPERATION_START: u32 = 10;
 pub const MC_HOST_TRANSCRIPT_OPERATION_CANCEL: u32 = 11;
 pub const MC_HOST_TRANSCRIPT_SNAPSHOT: u32 = 12;
+pub const MC_HOST_TRANSCRIPT_ATTACH_UPDATE: u32 = 13;
 
 extern crate alloc;
 use alloc::collections::BTreeMap;
@@ -634,15 +639,16 @@ impl HostCallAttachment {
     }
 }
 
-/// Mount a plan-registered host-call driver at its own path.
+/// MOUNT a plan-registered host-call driver at its own path; `revalidate` is for a driver whose files change behind the mount. UNMOUNT that path. MOUNT_INVALIDATE forgets what the kernel learned for `path` and everything beneath it; both flags are false for these two.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MountRequest {
     pub path: String,
     pub read_only: bool,
+    pub revalidate: bool,
 }
 
 pub const MOUNT_REQUEST_MSG_ID: u16 = 30;
-pub const MOUNT_REQUEST_VERSION: u8 = 1;
+pub const MOUNT_REQUEST_VERSION: u8 = 2;
 pub const MOUNT_REQUEST_MAX_FRAME_BYTES: usize = 1048576;
 impl MountRequest {
     pub fn encode(&self) -> Vec<u8> {
@@ -651,6 +657,7 @@ impl MountRequest {
         out.push(MOUNT_REQUEST_VERSION);
         ctl_put_str(&mut out, &self.path);
         ctl_put_bool(&mut out, self.read_only);
+        ctl_put_bool(&mut out, self.revalidate);
         out
     }
 
@@ -661,10 +668,12 @@ impl MountRequest {
         if ctl_read_u8(bytes, &mut off)? != MOUNT_REQUEST_VERSION { return Err(WireError::UnsupportedVersion); }
         let path = ctl_read_str(bytes, &mut off)?;
         let read_only = ctl_read_bool(bytes, &mut off)?;
+        let revalidate = ctl_read_bool(bytes, &mut off)?;
         if off != bytes.len() { return Err(WireError::TrailingBytes); }
         Ok(Self {
             path,
             read_only,
+            revalidate,
         })
     }
 }
@@ -1767,7 +1776,7 @@ impl EffectTranscriptEntry {
 
 // Native embedder ABI constants.
 pub const MC_HOST_ABI_MAJOR: u16 = 1;
-pub const MC_HOST_ABI_MINOR: u16 = 4;
+pub const MC_HOST_ABI_MINOR: u16 = 6;
 pub const MC_HOST_LAYOUT_HEADER_SIZE: usize = 8;
 pub const MC_HOST_LAYOUT_HEADER_ALIGN: usize = 4;
 pub const MC_HOST_LAYOUT_HEADER_SIZE_OFFSET: usize = 0;
@@ -1809,11 +1818,11 @@ pub const MC_HOST_LAYOUT_RUNTIME_OPTIONS_MAX_KERNEL_BYTES_OFFSET: usize = 76;
 pub const MC_HOST_LAYOUT_RUNTIME_OPTIONS_MAX_COMPILED_MODULES_OFFSET: usize = 80;
 pub const MC_HOST_LAYOUT_RUNTIME_OPTIONS_MAX_IMAGE_BYTES_OFFSET: usize = 84;
 pub const MC_HOST_LAYOUT_RUNTIME_OPTIONS_MAX_SNAPSHOT_HANDLES_OFFSET: usize = 88;
-pub const MC_HOST_LAYOUT_RUNTIME_OPTIONS_RESERVED_RESOURCE_OPTIONS_OFFSET: usize = 92;
+pub const MC_HOST_LAYOUT_RUNTIME_OPTIONS_MAX_PLANS_OFFSET: usize = 92;
 pub const MC_HOST_LAYOUT_RUNTIME_OPTIONS_MAX_OPERATION_RESULT_BYTES_OFFSET: usize = 96;
-pub const MC_HOST_LAYOUT_RUNTIME_OPTIONS_RESERVED_RESULT_OPTIONS_OFFSET: usize = 100;
+pub const MC_HOST_LAYOUT_RUNTIME_OPTIONS_MAX_LAYERS_OFFSET: usize = 100;
 pub const MC_HOST_LAYOUT_RUNTIME_OPTIONS_MAX_MESSAGE_BYTES_OFFSET: usize = 104;
-pub const MC_HOST_LAYOUT_RUNTIME_OPTIONS_RESERVED_MESSAGE_OPTIONS_OFFSET: usize = 108;
+pub const MC_HOST_LAYOUT_RUNTIME_OPTIONS_MAX_TERMINAL_INPUT_BYTES_OFFSET: usize = 108;
 pub const MC_HOST_LAYOUT_RUNTIME_OPTIONS_MAX_EFFECT_EVENT_BYTES_OFFSET: usize = 112;
 pub const MC_HOST_LAYOUT_RUNTIME_OPTIONS_MAX_EFFECT_SINGLE_RESPONSE_BYTES_OFFSET: usize = 116;
 pub const MC_HOST_LAYOUT_LIBRARY_INFO_SIZE: usize = 24;
