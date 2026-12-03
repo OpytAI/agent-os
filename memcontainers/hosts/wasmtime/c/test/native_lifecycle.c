@@ -3289,7 +3289,11 @@ int main(int argc, char **argv) {
          "start concurrent VM observer");
     while (!atomic_load_explicit(&close_probe.observed, memory_order_acquire))
         sched_yield();
-    check(vm_api.vm_close(runtime, forked, NULL), "close fork child during status reads");
+    /* A status read holds the VM for an instant; close reports BUSY then. */
+    mc_host_result_t closed;
+    while ((closed = vm_api.vm_close(runtime, forked, NULL)) == MC_HOST_BUSY)
+        sched_yield();
+    check(closed, "close fork child during status reads");
     need(pthread_join(observer, NULL) == 0 &&
              atomic_load_explicit(&close_probe.stale, memory_order_acquire),
          "retire VM handle across concurrent status calls");
