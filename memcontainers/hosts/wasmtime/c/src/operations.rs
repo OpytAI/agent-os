@@ -105,6 +105,40 @@ impl OperationRecord {
         }
     }
 
+    /// An operation that was running in a VM when its snapshot was taken,
+    /// found again in the VM restored from it.
+    pub fn carried(vm: u64, kind: u32, job: i32, max_result_bytes: usize) -> Result<Self, u32> {
+        let state = match kind {
+            contract::MC_HOST_OP_EXEC_SHELL | contract::MC_HOST_OP_EXEC_DIRECT => {
+                OperationState::PendingExec(job)
+            }
+            contract::MC_HOST_OP_SERVICE_CALL => OperationState::PendingService(job),
+            _ => return Err(contract::MC_HOST_INVALID_ARGUMENT),
+        };
+        Ok(Self {
+            vm,
+            kind,
+            ordinal: AtomicU64::new(0),
+            max_result_bytes,
+            state: Mutex::new(state),
+        })
+    }
+
+    /// The kernel job a pending operation is waiting on, when the kernel holds
+    /// everything about it. Such an operation is part of the machine, so it is
+    /// in a snapshot; the others keep state on the host and are not.
+    pub fn kernel_job(&self) -> Result<Option<i32>, u32> {
+        let state = self.state.lock().map_err(|_| contract::MC_HOST_INTERNAL)?;
+        Ok(match (&*state, self.kind) {
+            (
+                OperationState::PendingExec(job),
+                contract::MC_HOST_OP_EXEC_SHELL | contract::MC_HOST_OP_EXEC_DIRECT,
+            ) => Some(*job),
+            (OperationState::PendingService(job), contract::MC_HOST_OP_SERVICE_CALL) => Some(*job),
+            _ => None,
+        })
+    }
+
     pub fn ordinal(&self) -> u64 {
         self.ordinal.load(Ordering::Acquire)
     }

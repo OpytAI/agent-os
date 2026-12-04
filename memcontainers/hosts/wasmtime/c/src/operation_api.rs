@@ -377,6 +377,26 @@ pub unsafe extern "C" fn close(runtime: u64, operation: u64, error: *mut Error) 
     })
 }
 
+pub unsafe extern "C" fn carried(
+    runtime: u64,
+    vm: u64,
+    ordinal: u64,
+    out_operation: *mut u64,
+    error: *mut Error,
+) -> ResultCode {
+    guard_vm(error, runtime, vm, || {
+        if out_operation.is_null() || (out_operation as usize) % align_of::<u64>() != 0 {
+            return Err(contract::MC_HOST_INVALID_ARGUMENT);
+        }
+        unsafe { *out_operation = 0 };
+        let operation = ActiveRuntime::acquire(runtime)?
+            .state
+            .carried_operation(vm, ordinal)?;
+        unsafe { *out_operation = operation };
+        Ok(())
+    })
+}
+
 pub static OPERATION_API: OperationApi = OperationApi {
     header: Header {
         size: size_of::<OperationApi>() as u32,
@@ -389,4 +409,5 @@ pub static OPERATION_API: OperationApi = OperationApi {
     peek,
     cancel,
     close,
+    carried,
 };

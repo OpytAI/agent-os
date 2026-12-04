@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #define MC_HOST_ABI_MAJOR UINT16_C(1)
-#define MC_HOST_ABI_MINOR UINT16_C(6)
+#define MC_HOST_ABI_MINOR UINT16_C(7)
 #define MC_HOST_LAYOUT_HEADER_SIZE 8
 #define MC_HOST_LAYOUT_HEADER_ALIGN 4
 #define MC_HOST_LAYOUT_HEADER_SIZE_OFFSET 0
@@ -183,7 +183,7 @@
 #define MC_HOST_LAYOUT_SNAPSHOT_BEGIN_OPTIONS_ALIGN 8
 #define MC_HOST_LAYOUT_SNAPSHOT_BEGIN_OPTIONS_HEADER_OFFSET 0
 #define MC_HOST_LAYOUT_SNAPSHOT_BEGIN_OPTIONS_MODE_OFFSET 8
-#define MC_HOST_LAYOUT_SNAPSHOT_BEGIN_OPTIONS_RESERVED_OFFSET 12
+#define MC_HOST_LAYOUT_SNAPSHOT_BEGIN_OPTIONS_FLAGS_OFFSET 12
 #define MC_HOST_LAYOUT_SNAPSHOT_BEGIN_OPTIONS_BASELINE_OFFSET 16
 #define MC_HOST_LAYOUT_SNAPSHOT_INFO_SIZE 128
 #define MC_HOST_LAYOUT_SNAPSHOT_INFO_ALIGN 8
@@ -224,7 +224,7 @@
 #define MC_HOST_LAYOUT_OPERATION_STATUS_ERROR_OFFSET 16
 #define MC_HOST_LAYOUT_OPERATION_STATUS_RESERVED_OFFSET 20
 #define MC_HOST_LAYOUT_OPERATION_STATUS_RESULT_LENGTH_OFFSET 24
-#define MC_HOST_LAYOUT_OPERATION_API_SIZE 56
+#define MC_HOST_LAYOUT_OPERATION_API_SIZE 64
 #define MC_HOST_LAYOUT_OPERATION_API_ALIGN 8
 #define MC_HOST_LAYOUT_OPERATION_API_HEADER_OFFSET 0
 #define MC_HOST_LAYOUT_OPERATION_API_START_OFFSET 8
@@ -233,6 +233,7 @@
 #define MC_HOST_LAYOUT_OPERATION_API_PEEK_OFFSET 32
 #define MC_HOST_LAYOUT_OPERATION_API_CANCEL_OFFSET 40
 #define MC_HOST_LAYOUT_OPERATION_API_CLOSE_OFFSET 48
+#define MC_HOST_LAYOUT_OPERATION_API_CARRIED_OFFSET 56
 #define MC_HOST_LAYOUT_ATTACHMENT_API_SIZE 56
 #define MC_HOST_LAYOUT_ATTACHMENT_API_ALIGN 8
 #define MC_HOST_LAYOUT_ATTACHMENT_API_HEADER_OFFSET 0
@@ -393,6 +394,7 @@
 #define MC_HOST_OUTPUT_POISONED UINT32_C(2)
 #define MC_HOST_SNAPSHOT_FULL UINT32_C(1)
 #define MC_HOST_SNAPSHOT_INCREMENTAL UINT32_C(2)
+#define MC_HOST_SNAPSHOT_CARRY_OPERATIONS UINT32_C(1)
 #define MC_HOST_OP_NEW UINT32_C(0)
 #define MC_HOST_OP_PENDING UINT32_C(1)
 #define MC_HOST_OP_READY UINT32_C(2)
@@ -1807,6 +1809,38 @@ static inline mc_host_wire_result mc_host_wire_encode_connection_identity(const 
     }
     return MC_HOST_WIRE_OK;
 }
+#define MC_HOST_WIRE_CARRIED_OPERATION_MAX_FRAME_BYTES ((size_t)UINT32_C(64))
+
+typedef struct mc_host_wire_carried_operation {
+    uint32_t kind;
+    int32_t job;
+} mc_host_wire_carried_operation;
+static inline mc_host_wire_result mc_host_wire_decode_carried_operation(const uint8_t *data, size_t len, mc_host_wire_carried_operation *out) {
+    if (!out || (len && !data)) return MC_HOST_WIRE_INVALID_ARGUMENT;
+    if (len > 64) return MC_HOST_WIRE_TOO_LARGE;
+    memset(out, 0, sizeof(*out));
+    mc_host_wire_reader r = {data, len, 0, MC_HOST_WIRE_OK};
+    if (mc_host_wire_get_u16(&r) != 57 && r.error == MC_HOST_WIRE_OK) return MC_HOST_WIRE_WRONG_MESSAGE;
+    if (mc_host_wire_get_u8(&r) != 1 && r.error == MC_HOST_WIRE_OK) return MC_HOST_WIRE_UNSUPPORTED_VERSION;
+        out->kind = mc_host_wire_get_u32(&r);
+        out->job = mc_host_wire_get_u32(&r);
+    if (r.error != MC_HOST_WIRE_OK) return r.error;
+    return r.off == r.len ? MC_HOST_WIRE_OK : MC_HOST_WIRE_TRAILING_BYTES;
+}
+static inline mc_host_wire_result mc_host_wire_encode_carried_operation(const mc_host_wire_carried_operation *value, uint8_t *data, size_t capacity, size_t *required) {
+    if (!value || !required || (capacity && !data)) return MC_HOST_WIRE_INVALID_ARGUMENT;
+    for (int pass = 0; pass < 2; ++pass) {
+        mc_host_wire_writer w = {pass ? data : NULL, capacity, 0, MC_HOST_WIRE_OK};
+        mc_host_wire_put_u16(&w, 57);
+        mc_host_wire_put_u8(&w, 1);
+            mc_host_wire_put_u32(&w, (uint32_t)value->kind);
+            mc_host_wire_put_u32(&w, (uint32_t)value->job);
+        if (w.error != MC_HOST_WIRE_OK) return w.error;
+        if (w.off > 64) return MC_HOST_WIRE_TOO_LARGE;
+        if (!pass) { *required = w.off; if (capacity < w.off) return MC_HOST_WIRE_BUFFER_TOO_SMALL; }
+    }
+    return MC_HOST_WIRE_OK;
+}
 #define MC_HOST_WIRE_SNAPSHOT_ATTACHMENT_MANIFEST_MAX_FRAME_BYTES ((size_t)UINT32_C(1048576))
 
 typedef struct mc_host_wire_snapshot_attachment_manifest {
@@ -1820,6 +1854,7 @@ typedef struct mc_host_wire_snapshot_attachment_manifest {
     uint8_t has_policy_digest;
     mc_host_wire_bytes policy_digest;
     uint8_t native_net;
+    mc_host_wire_list operations;
 } mc_host_wire_snapshot_attachment_manifest;
 static inline mc_host_wire_result mc_host_wire_decode_snapshot_attachment_manifest(const uint8_t *data, size_t len, mc_host_wire_snapshot_attachment_manifest *out) {
     if (!out || (len && !data)) return MC_HOST_WIRE_INVALID_ARGUMENT;
@@ -1827,7 +1862,7 @@ static inline mc_host_wire_result mc_host_wire_decode_snapshot_attachment_manife
     memset(out, 0, sizeof(*out));
     mc_host_wire_reader r = {data, len, 0, MC_HOST_WIRE_OK};
     if (mc_host_wire_get_u16(&r) != 48 && r.error == MC_HOST_WIRE_OK) return MC_HOST_WIRE_WRONG_MESSAGE;
-    if (mc_host_wire_get_u8(&r) != 2 && r.error == MC_HOST_WIRE_OK) return MC_HOST_WIRE_UNSUPPORTED_VERSION;
+    if (mc_host_wire_get_u8(&r) != 3 && r.error == MC_HOST_WIRE_OK) return MC_HOST_WIRE_UNSUPPORTED_VERSION;
         out->content_digest = mc_host_wire_get_bytes(&r, 0);
         {
         out->routes.count = mc_host_wire_get_u32(&r);
@@ -1864,6 +1899,17 @@ static inline mc_host_wire_result mc_host_wire_decode_snapshot_attachment_manife
         out->policy_digest = mc_host_wire_get_bytes(&r, 0);
     }
         out->native_net = mc_host_wire_get_flag(&r);
+        {
+        out->operations.count = mc_host_wire_get_u32(&r);
+        out->operations.data = r.data + r.off;
+        size_t list_start = r.off;
+        for (uint32_t i = 0; i < out->operations.count && r.error == MC_HOST_WIRE_OK; ++i) {
+            mc_host_wire_bytes item = mc_host_wire_get_bytes(&r, 0);
+            mc_host_wire_carried_operation nested;
+            if (r.error == MC_HOST_WIRE_OK) r.error = mc_host_wire_decode_carried_operation(item.data, item.len, &nested);
+        }
+        out->operations.len = r.off - list_start;
+        }
     if (r.error != MC_HOST_WIRE_OK) return r.error;
     return r.off == r.len ? MC_HOST_WIRE_OK : MC_HOST_WIRE_TRAILING_BYTES;
 }
@@ -1872,7 +1918,7 @@ static inline mc_host_wire_result mc_host_wire_encode_snapshot_attachment_manife
     for (int pass = 0; pass < 2; ++pass) {
         mc_host_wire_writer w = {pass ? data : NULL, capacity, 0, MC_HOST_WIRE_OK};
         mc_host_wire_put_u16(&w, 48);
-        mc_host_wire_put_u8(&w, 2);
+        mc_host_wire_put_u8(&w, 3);
             mc_host_wire_put_bytes(&w, value->content_digest, 0);
             {
             mc_host_wire_reader list_reader = {value->routes.data, value->routes.len, 0, MC_HOST_WIRE_OK};
@@ -1913,6 +1959,17 @@ static inline mc_host_wire_result mc_host_wire_encode_snapshot_attachment_manife
         }
             if (value->native_net > 1) return MC_HOST_WIRE_INVALID_PRESENCE;
             mc_host_wire_put_u8(&w, value->native_net);
+            {
+            mc_host_wire_reader list_reader = {value->operations.data, value->operations.len, 0, MC_HOST_WIRE_OK};
+            for (uint32_t i = 0; i < value->operations.count; ++i) {
+                mc_host_wire_bytes item = mc_host_wire_get_bytes(&list_reader, 0);
+                mc_host_wire_carried_operation nested;
+                if (list_reader.error == MC_HOST_WIRE_OK) list_reader.error = mc_host_wire_decode_carried_operation(item.data, item.len, &nested);
+            }
+            if (list_reader.error != MC_HOST_WIRE_OK || list_reader.off != value->operations.len) return list_reader.error == MC_HOST_WIRE_OK ? MC_HOST_WIRE_TRAILING_BYTES : list_reader.error;
+            mc_host_wire_put_u32(&w, value->operations.count);
+            mc_host_wire_put(&w, value->operations.data, value->operations.len);
+            }
         if (w.error != MC_HOST_WIRE_OK) return w.error;
         if (w.off > 1048576) return MC_HOST_WIRE_TOO_LARGE;
         if (!pass) { *required = w.off; if (capacity < w.off) return MC_HOST_WIRE_BUFFER_TOO_SMALL; }

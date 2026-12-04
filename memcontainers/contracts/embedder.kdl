@@ -6,7 +6,7 @@
 // Layout entries are the stable v1 manifest for the public C declarations and
 // their Rust FFI mirrors. Generated constants are checked by both compilers.
 
-abi-version major=1 minor=6
+abi-version major=1 minor=7
 
 layout "HEADER" size=8 align=4 {
   offset "size" value=0
@@ -184,7 +184,7 @@ layout "OUTPUT_API" size=48 align=8 {
 layout "SNAPSHOT_BEGIN_OPTIONS" size=24 align=8 {
   offset "header" value=0
   offset "mode" value=8
-  offset "reserved" value=12
+  offset "flags" value=12
   offset "baseline" value=16
 }
 layout "SNAPSHOT_INFO" size=128 align=8 {
@@ -226,7 +226,7 @@ layout "OPERATION_STATUS" size=32 align=8 {
   offset "reserved" value=20
   offset "result_length" value=24
 }
-layout "OPERATION_API" size=56 align=8 {
+layout "OPERATION_API" size=64 align=8 {
   offset "header" value=0
   offset "start" value=8
   offset "poll" value=16
@@ -234,6 +234,7 @@ layout "OPERATION_API" size=56 align=8 {
   offset "peek" value=32
   offset "cancel" value=40
   offset "close" value=48
+  offset "carried" value=56
 }
 layout "ATTACHMENT_API" size=56 align=8 {
   offset "header" value=0
@@ -398,6 +399,7 @@ constant "MC_HOST_OUTPUT_ABOVE_HIGH_WATER" value=1 type="u32"
 constant "MC_HOST_OUTPUT_POISONED" value=2 type="u32"
 constant "MC_HOST_SNAPSHOT_FULL" value=1 type="u32"
 constant "MC_HOST_SNAPSHOT_INCREMENTAL" value=2 type="u32"
+constant "MC_HOST_SNAPSHOT_CARRY_OPERATIONS" value=1
 constant "MC_HOST_OP_NEW" value=0 type="u32"
 constant "MC_HOST_OP_PENDING" value=1 type="u32"
 constant "MC_HOST_OP_READY" value=2 type="u32"
@@ -632,7 +634,13 @@ message "ConnectionIdentity" id=53 version=1 max-bytes=1048576 {
   doc "The non-secret connection authority that strict restore must reattach."
 }
 
-message "SnapshotAttachmentManifest" id=48 version=2 max-bytes=1048576 {
+message "CarriedOperation" id=57 version=1 max-bytes=64 {
+  field "kind" type="u32"
+  field "job" type="i32"
+  doc "One operation that was running when a snapshot was taken: its kind and the kernel job that holds it. The job is in the snapshot; this record is how a restoring host finds it."
+}
+
+message "SnapshotAttachmentManifest" id=48 version=3 max-bytes=1048576 {
   field "content_digest" type="bytes"
   field "routes" type="list<HostCallAttachment>"
   field "persist_identity" type="str" opt=1
@@ -640,7 +648,8 @@ message "SnapshotAttachmentManifest" id=48 version=2 max-bytes=1048576 {
   field "connections" type="list<ConnectionIdentity>"
   field "policy_digest" type="bytes" opt=1
   field "native_net" type="bool"
-  doc "Non-secret companion metadata for an exact MCSN and its native attachment identities."
+  field "operations" type="list<CarriedOperation>"
+  doc "Non-secret companion metadata for an exact MCSN: its native attachment identities, and the operations that were running in it, in the order they were started."
 }
 
 message "ConnectionAttachment" id=49 version=1 max-bytes=1048576 {

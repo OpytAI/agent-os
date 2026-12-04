@@ -148,6 +148,9 @@ impl KernelExports {
     pub(crate) fn require_ctl_exec_poll(&self) -> Result<TypedFunc<i32, i32>> {
         Self::require(&self.mc_ctl_exec_poll, "mc_ctl_exec_poll")
     }
+    pub(crate) fn require_ctl_exec_peek_at(&self) -> Result<TypedFunc<i32, i32>> {
+        Self::require(&self.mc_ctl_exec_peek_at, "mc_ctl_exec_peek_at")
+    }
     pub(crate) fn require_ctl_exec_close(&self) -> Result<TypedFunc<i32, i32>> {
         Self::require(&self.mc_ctl_exec_close, "mc_ctl_exec_close")
     }

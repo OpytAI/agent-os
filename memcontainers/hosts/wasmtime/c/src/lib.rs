@@ -308,7 +308,7 @@ struct OutputApi {
 struct SnapshotBeginOptions {
     header: Header,
     mode: u32,
-    reserved: u32,
+    flags: u32,
     baseline: u64,
 }
 
@@ -382,6 +382,7 @@ struct OperationApi {
     peek: unsafe extern "C" fn(u64, u64, u32, u64, *mut Buffer, *mut u64, *mut Error) -> ResultCode,
     cancel: unsafe extern "C" fn(u64, u64, *mut Error) -> ResultCode,
     close: unsafe extern "C" fn(u64, u64, *mut Error) -> ResultCode,
+    carried: unsafe extern "C" fn(u64, u64, u64, *mut u64, *mut Error) -> ResultCode,
 }
 
 #[repr(C)]
@@ -897,8 +898,8 @@ const _: () = {
             == contract::MC_HOST_LAYOUT_SNAPSHOT_BEGIN_OPTIONS_MODE_OFFSET
     );
     assert!(
-        offset_of!(SnapshotBeginOptions, reserved)
-            == contract::MC_HOST_LAYOUT_SNAPSHOT_BEGIN_OPTIONS_RESERVED_OFFSET
+        offset_of!(SnapshotBeginOptions, flags)
+            == contract::MC_HOST_LAYOUT_SNAPSHOT_BEGIN_OPTIONS_FLAGS_OFFSET
     );
     assert!(
         offset_of!(SnapshotBeginOptions, baseline)
@@ -1033,6 +1034,9 @@ const _: () = {
         offset_of!(OperationApi, cancel) == contract::MC_HOST_LAYOUT_OPERATION_API_CANCEL_OFFSET
     );
     assert!(offset_of!(OperationApi, close) == contract::MC_HOST_LAYOUT_OPERATION_API_CLOSE_OFFSET);
+    assert!(
+        offset_of!(OperationApi, carried) == contract::MC_HOST_LAYOUT_OPERATION_API_CARRIED_OFFSET
+    );
     assert!(size_of::<AttachmentApi>() == contract::MC_HOST_LAYOUT_ATTACHMENT_API_SIZE);
     assert!(align_of::<AttachmentApi>() == contract::MC_HOST_LAYOUT_ATTACHMENT_API_ALIGN);
     assert!(

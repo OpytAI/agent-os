@@ -115,9 +115,10 @@ pub unsafe extern "C" fn begin(
         ) {
             return Err(contract::MC_HOST_INVALID_ARGUMENT);
         }
-        if options.reserved != 0 {
+        if options.flags & !contract::MC_HOST_SNAPSHOT_CARRY_OPERATIONS != 0 {
             return Err(contract::MC_HOST_UNSUPPORTED);
         }
+        let carry = options.flags & contract::MC_HOST_SNAPSHOT_CARRY_OPERATIONS != 0;
         let baseline = match options.mode {
             contract::MC_HOST_SNAPSHOT_FULL if options.baseline == 0 => None,
             contract::MC_HOST_SNAPSHOT_INCREMENTAL if options.baseline != 0 => {
@@ -126,7 +127,7 @@ pub unsafe extern "C" fn begin(
             _ => return Err(contract::MC_HOST_INVALID_ARGUMENT),
         };
         let active = ActiveRuntime::acquire(runtime)?;
-        let (snapshot, description) = active.state.begin_snapshot(vm, baseline)?;
+        let (snapshot, description) = active.state.begin_snapshot(vm, baseline, carry)?;
         let value = info(description, size);
         unsafe {
             copy_output(out_info, &value, size);

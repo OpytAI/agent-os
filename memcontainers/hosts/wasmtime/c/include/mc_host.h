@@ -288,7 +288,13 @@ typedef struct mc_host_output_api_v1 {
 typedef struct mc_host_snapshot_begin_options_v1 {
     mc_host_header_v1 header;
     uint32_t mode;
-    uint32_t reserved;
+    /* CARRY_OPERATIONS allows the snapshot while a program or a service call the
+     * application started is still running. Such an operation is a job inside
+     * the kernel, so it is part of the snapshot; the attachment manifest lists
+     * the ones captured. Restore with that manifest and take each one back with
+     * operation_api.carried. Without the flag a pending operation refuses the
+     * snapshot, as does any pending operation that keeps state on the host. */
+    uint32_t flags;
     mc_host_handle_t baseline;
 } mc_host_snapshot_begin_options_v1;
 
@@ -313,6 +319,12 @@ typedef struct mc_host_snapshot_readiness_v1 {
     uint32_t reserved;
 } mc_host_snapshot_readiness_v1;
 
+/* A full snapshot is verified when it is imported as a baseline: every byte of
+ * its memory image is hashed once. Captures against the baseline and restores
+ * from it, or from an incremental snapshot taken against it, rely on that
+ * check and hash only what changed. A restore recognises an imported baseline
+ * by its bytes, so import the baseline before restoring against it. Bytes the
+ * runtime has not seen before are verified in full on every restore. */
 typedef struct mc_host_snapshot_api_v1 {
     mc_host_header_v1 header;
     mc_host_result_t(MC_HOST_CALL *baseline_import)(mc_host_runtime_t, mc_host_handle_t,
@@ -359,6 +371,12 @@ typedef struct mc_host_operation_api_v1 {
                                          mc_host_buffer_v1 *, uint64_t *, mc_host_error_v1 *);
     mc_host_result_t(MC_HOST_CALL *cancel)(mc_host_runtime_t, mc_host_handle_t, mc_host_error_v1 *);
     mc_host_result_t(MC_HOST_CALL *close)(mc_host_runtime_t, mc_host_handle_t, mc_host_error_v1 *);
+    /* The operation a VM carried across its last snapshot, by its position among
+     * them: one for the earliest started. A VM that was snapshotted with
+     * CARRY_OPERATIONS and a VM restored from that snapshot with its manifest
+     * both answer here, and number alike. STALE_HANDLE when there is none. */
+    mc_host_result_t(MC_HOST_CALL *carried)(mc_host_runtime_t, mc_host_handle_t, uint64_t,
+                                            mc_host_handle_t *, mc_host_error_v1 *);
 } mc_host_operation_api_v1;
 
 typedef struct mc_host_attachment_api_v1 {
@@ -451,7 +469,10 @@ typedef struct mc_host_effect_api_v1 {
      * The VM is driven to the entry's tick and the entry takes effect there; a
      * request entry must match a request the guest has issued. Feed entries in
      * sequence order. An OPERATION_START entry returns the new operation in
-     * out_operation, which is zero otherwise. REPLAY_DIVERGED means the guest
+     * out_operation. A REQUEST entry returns this runtime's handle for the
+     * effect the recording leased: when the entries run out before the
+     * effect's answer, answer it through that handle like any other lease. It
+     * is zero for every other entry. REPLAY_DIVERGED means the guest
      * did not repeat the recording. WOULD_BLOCK means the VM cannot tick until
      * the caller drains its output; nothing was applied, so call again with the
      * same entry. Do not take effects from this VM while replaying it. An

@@ -862,9 +862,30 @@ impl KernelHostBuilder {
         self.restore_with_base(snapshot, Some(base))
     }
 
+    /// Restore an incremental snapshot against a baseline that is already
+    /// verified. The snapshot is checked as strictly as in
+    /// [`Self::restore_incremental`]; only the baseline is not hashed again.
+    pub fn restore_verified(self, snapshot: &[u8], base: &VerifiedBase) -> Result<KernelHost> {
+        self.restore_checked(snapshot, Some(base.bytes()), Some(base))
+    }
+
+    /// Restore a verified full snapshot itself.
+    pub fn restore_base(self, base: &VerifiedBase) -> Result<KernelHost> {
+        self.restore_checked(base.bytes(), None, Some(base))
+    }
+
     fn restore_with_base(self, snapshot: &[u8], base: Option<&[u8]>) -> Result<KernelHost> {
+        self.restore_checked(snapshot, base, None)
+    }
+
+    fn restore_checked(
+        self,
+        snapshot: &[u8],
+        base: Option<&[u8]>,
+        verified: Option<&VerifiedBase>,
+    ) -> Result<KernelHost> {
         let kernel_digest = sha256_digest(&self.wasm_bytes);
-        let validated = validate_snapshot(snapshot, base, &kernel_digest)?;
+        let validated = validate_snapshot(snapshot, base, &kernel_digest, verified)?;
         let image_len = validated.view.memory_len;
         let view = validated.view;
         let baseline_tree = validated.base_tree.clone();
@@ -1007,6 +1028,75 @@ struct ValidatedSnapshot<'a> {
     view: snapshot_rust::SnapshotView<'a>,
     base: Option<snapshot_rust::SnapshotView<'a>>,
     base_tree: Option<IntegrityTree>,
+    /// The tree of a full snapshot that is itself a verified baseline.
+    full_tree: Option<IntegrityTree>,
+}
+
+/// A full snapshot whose integrity has been checked once, with what the check
+/// computed.
+///
+/// Verifying a snapshot means hashing every byte of the memory image it holds.
+/// A baseline is restored from and captured against many times, and its bytes
+/// never change, so the check is worth doing once. This value owns the bytes it
+/// vouches for: nothing can hold a proof for bytes other than the ones that
+/// were hashed, so using it in place of a fresh check is as strict as the check.
+#[derive(Clone)]
+pub struct VerifiedBase {
+    bytes: Arc<[u8]>,
+    id: SnapshotDigest,
+    tree: IntegrityTree,
+    description: SnapshotDescription,
+}
+
+impl VerifiedBase {
+    /// Check a full snapshot: its framing, and that its memory image hashes to
+    /// the root its header states.
+    pub fn verify(bytes: Arc<[u8]>) -> Result<Self> {
+        let (id, tree, description) = {
+            let view = parse_snapshot(&bytes).map_err(|e| anyhow!("invalid snapshot: {e}"))?;
+            if view.kind != SnapshotKind::Full {
+                return Err(anyhow!("invalid snapshot: baseline_not_full"));
+            }
+            let tree = IntegrityTree::from_memory(view.pages);
+            if tree.root() != view.memory_root {
+                return Err(anyhow!("invalid snapshot: memory_root_mismatch"));
+            }
+            let id = baseline_id(&view.kernel_digest, &view.memory_root, view.memory_len);
+            let description = SnapshotDescription {
+                incremental: false,
+                kernel_digest: view.kernel_digest,
+                baseline_id: id,
+                content_digest: sha256_digest(&bytes),
+                length: bytes.len(),
+                memory_len: view.memory_len,
+            };
+            (id, tree, description)
+        };
+        Ok(Self {
+            bytes,
+            id,
+            tree,
+            description,
+        })
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The bytes, shared without a copy.
+    pub fn shared(&self) -> Arc<[u8]> {
+        Arc::clone(&self.bytes)
+    }
+
+    pub fn description(&self) -> SnapshotDescription {
+        self.description
+    }
+
+    /// Whether `bytes` are these very bytes, not merely equal ones.
+    fn is(&self, bytes: &[u8]) -> bool {
+        std::ptr::eq(self.bytes.as_ptr(), bytes.as_ptr()) && self.bytes.len() == bytes.len()
+    }
 }
 
 /// Validate MCSN framing and the full baseline before allocating the declared memory.
@@ -1015,16 +1105,21 @@ fn validate_snapshot<'a>(
     snapshot: &'a [u8],
     base: Option<&'a [u8]>,
     kernel_digest: &SnapshotDigest,
+    verified: Option<&VerifiedBase>,
 ) -> Result<ValidatedSnapshot<'a>> {
     let view = parse_snapshot(snapshot).map_err(|e| anyhow!("invalid snapshot: {e}"))?;
     if &view.kernel_digest != kernel_digest {
         return Err(anyhow!("invalid snapshot: kernel_digest_mismatch"));
     }
+    let mut full_tree = None;
     let (base_view, base_tree) = match view.kind {
         SnapshotKind::Full => {
             if base.is_some() {
                 return Err(anyhow!("invalid snapshot: unexpected_base_snapshot"));
             }
+            full_tree = verified
+                .filter(|verified| verified.is(snapshot))
+                .map(|verified| verified.tree.clone());
             (None, None)
         }
         SnapshotKind::Incremental => {
@@ -1037,10 +1132,18 @@ fn validate_snapshot<'a>(
             if base_view.kernel_digest != *kernel_digest {
                 return Err(anyhow!("invalid snapshot: base_kernel_digest_mismatch"));
             }
-            let tree = IntegrityTree::from_memory(base_view.pages);
-            if tree.root() != base_view.memory_root {
-                return Err(anyhow!("invalid snapshot: base_memory_root_mismatch"));
-            }
+            // A verified baseline was hashed when it was verified; any other
+            // is hashed here.
+            let tree = match verified.filter(|verified| verified.is(base)) {
+                Some(verified) => verified.tree.clone(),
+                None => {
+                    let tree = IntegrityTree::from_memory(base_view.pages);
+                    if tree.root() != base_view.memory_root {
+                        return Err(anyhow!("invalid snapshot: base_memory_root_mismatch"));
+                    }
+                    tree
+                }
+            };
             let id = baseline_id(
                 &base_view.kernel_digest,
                 &base_view.memory_root,
@@ -1059,6 +1162,7 @@ fn validate_snapshot<'a>(
         view,
         base: base_view,
         base_tree,
+        full_tree,
     })
 }
 
@@ -1075,9 +1179,43 @@ pub struct SnapshotDescription {
     pub memory_len: usize,
 }
 
+/// Describe a snapshot this host has just captured, from its own header.
+///
+/// [`inspect_snapshot_bytes`] is for bytes that arrive from elsewhere: it
+/// rebuilds the memory image and hashes it to see that the header tells the
+/// truth. The header of a capture was written by the capture, from the image it
+/// had in hand, so there is nothing to find out. Do not call this on bytes that
+/// did not come straight from one of this host's snapshot calls.
+pub fn describe_capture(snapshot: &[u8]) -> Result<SnapshotDescription> {
+    let view = parse_snapshot(snapshot).map_err(|e| anyhow!("invalid snapshot: {e}"))?;
+    Ok(SnapshotDescription {
+        incremental: view.kind == SnapshotKind::Incremental,
+        kernel_digest: view.kernel_digest,
+        baseline_id: if view.kind == SnapshotKind::Full {
+            baseline_id(&view.kernel_digest, &view.memory_root, view.memory_len)
+        } else {
+            view.base_id
+        },
+        content_digest: sha256_digest(snapshot),
+        length: snapshot.len(),
+        memory_len: view.memory_len,
+    })
+}
+
+/// Whether well-framed snapshot bytes are an incremental snapshot.
+pub fn snapshot_is_incremental(snapshot: &[u8]) -> Result<bool> {
+    let view = parse_snapshot(snapshot).map_err(|e| anyhow!("invalid snapshot: {e}"))?;
+    Ok(view.kind == SnapshotKind::Incremental)
+}
+
+/// The identity of a snapshot's exact bytes, as its description states it.
+pub fn snapshot_content_digest(snapshot: &[u8]) -> [u8; 32] {
+    sha256_digest(snapshot)
+}
+
 pub fn inspect_snapshot_bytes(snapshot: &[u8], base: Option<&[u8]>) -> Result<SnapshotDescription> {
     let header = parse_snapshot(snapshot).map_err(|e| anyhow!("invalid snapshot: {e}"))?;
-    let validated = validate_snapshot(snapshot, base, &header.kernel_digest)?;
+    let validated = validate_snapshot(snapshot, base, &header.kernel_digest, None)?;
     let view = validated.view;
     if view.kind == SnapshotKind::Full {
         if IntegrityTree::from_memory(view.pages).root() != view.memory_root {
@@ -1112,7 +1250,10 @@ fn apply_snapshot(validated: ValidatedSnapshot<'_>, memory: &mut [u8]) -> Result
     let tree = match validated.base {
         None => {
             memory.copy_from_slice(validated.view.pages);
-            IntegrityTree::from_memory(memory)
+            match validated.full_tree {
+                Some(tree) => tree,
+                None => IntegrityTree::from_memory(memory),
+            }
         }
         Some(base_view) => {
             memory.fill(0);
@@ -1693,11 +1834,28 @@ impl KernelHost {
         max_bytes: usize,
     ) -> Result<Vec<u8>> {
         self.with_perf_scrubbed_for_snapshot(|host| {
-            host.snapshot_incremental_inner(base, max_bytes)
+            host.snapshot_incremental_inner(base, max_bytes, None)
         })
     }
 
-    fn snapshot_incremental_inner(&mut self, base: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
+    /// As [`Self::snapshot_incremental_bounded`], against a baseline that is
+    /// already verified and so is not hashed again.
+    pub fn snapshot_incremental_verified(
+        &mut self,
+        base: &VerifiedBase,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        self.with_perf_scrubbed_for_snapshot(|host| {
+            host.snapshot_incremental_inner(base.bytes(), max_bytes, Some(base))
+        })
+    }
+
+    fn snapshot_incremental_inner(
+        &mut self,
+        base: &[u8],
+        max_bytes: usize,
+        verified: Option<&VerifiedBase>,
+    ) -> Result<Vec<u8>> {
         self.ensure_snapshot_ready()?;
         let base_view = parse_snapshot(base).map_err(|e| anyhow!("invalid base snapshot: {e}"))?;
         if base_view.kind != SnapshotKind::Full {
@@ -1712,6 +1870,9 @@ impl KernelHost {
             base_view.memory_len,
         );
         let base_tree = match &self.snapshot_base {
+            _ if verified.is_some_and(|proof| proof.is(base) && proof.id == base_id) => {
+                verified.expect("checked above").tree.clone()
+            }
             Some(verified)
                 if verified.id == base_id
                     && verified.address == base.as_ptr() as usize
@@ -2558,7 +2719,16 @@ impl KernelHost {
         if len < 0 {
             return Err(anyhow!("exec_peek failed for job {job} ({len})"));
         }
-        let base = self.ctl_buf(0)?;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        // The kernel says where the output is and the host reads it there: a
+        // peek copies nothing inside the machine, so it is not one of its inputs.
+        let at = self.exports.require_ctl_exec_peek_at()?;
+        let base = wt(at.call(&mut self.store, job), "mc_ctl_exec_peek_at")? as u32 as usize;
+        if base == 0 {
+            return Err(anyhow!("exec_peek lost job {job}"));
+        }
         let data = self.memory.data(&self.store);
         let end = base
             .checked_add(len as usize)

@@ -714,6 +714,7 @@ pub const CONTROL_EXPORTS: &[&str] = &[
     "mc_ctl_exec_start",
     "mc_ctl_exec_poll",
     "mc_ctl_exec_peek",
+    "mc_ctl_exec_peek_at",
     "mc_ctl_exec_close",
     "mc_ctl_autocomplete",
     "mc_ctl_svc_call_start",
@@ -754,6 +755,7 @@ macro_rules! mc_control_table {
         mc_ctl_exec_start => ExecStart (request_len: u32) [i32];
         mc_ctl_exec_poll => ExecPoll (job_id: u32) [i32];
         mc_ctl_exec_peek => ExecPeek (job_id: u32) [i32];
+        mc_ctl_exec_peek_at => ExecPeekAt (job_id: u32) [mptr];
         mc_ctl_exec_close => ExecClose (job_id: u32) [i32];
         mc_ctl_autocomplete => Autocomplete (request_len: u32) [i32];
         mc_ctl_svc_call_start => SvcCallStart (request_len: u32) [i32];

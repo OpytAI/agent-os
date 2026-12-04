@@ -1,6 +1,6 @@
 # Native embedder contract
 
-ABI **1.6**.
+ABI **1.7**.
 
 | Constant | Type | Value |
 | --- | --- | ---: |
@@ -117,6 +117,7 @@ ABI **1.6**.
 | `MC_HOST_OUTPUT_POISONED` | `u32` | 2 |
 | `MC_HOST_SNAPSHOT_FULL` | `u32` | 1 |
 | `MC_HOST_SNAPSHOT_INCREMENTAL` | `u32` | 2 |
+| `MC_HOST_SNAPSHOT_CARRY_OPERATIONS` | `u32` | 1 |
 | `MC_HOST_OP_NEW` | `u32` | 0 |
 | `MC_HOST_OP_PENDING` | `u32` | 1 |
 | `MC_HOST_OP_READY` | `u32` | 2 |
@@ -199,7 +200,7 @@ ABI **1.6**.
 | `SNAPSHOT_READINESS` | 32 | 4 |
 | `SNAPSHOT_API` | 80 | 8 |
 | `OPERATION_STATUS` | 32 | 8 |
-| `OPERATION_API` | 56 | 8 |
+| `OPERATION_API` | 64 | 8 |
 | `ATTACHMENT_API` | 56 | 8 |
 | `EFFECT_INFO` | 24 | 8 |
 | `EFFECT_STATS` | 80 | 8 |
@@ -237,7 +238,8 @@ ABI **1.6**.
 | `HostToolAttachment` | 47 | 1 | 1048576 |
 | `ConnectionOrigin` | 54 | 1 | 1048576 |
 | `ConnectionIdentity` | 53 | 1 | 1048576 |
-| `SnapshotAttachmentManifest` | 48 | 2 | 1048576 |
+| `CarriedOperation` | 57 | 1 | 64 |
+| `SnapshotAttachmentManifest` | 48 | 3 | 1048576 |
 | `ConnectionAttachment` | 49 | 1 | 1048576 |
 | `ConnectionPolicyAttachment` | 50 | 1 | 1048576 |
 | `ToolApprovalRequest` | 51 | 1 | 4194304 |

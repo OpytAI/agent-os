@@ -2964,7 +2964,7 @@ static void verify_replay(const mc_host_api_v1 *api, const mc_host_vm_api_v1 *vm
                         &operation, NULL),
           "start recorded command");
     mc_host_operation_status_v1 op_status = MC_HOST_INIT(mc_host_operation_status_v1);
-    int answered = 0, ambient_replaced = 0;
+    int answered = 0, ambient_replaced = 0, peeks = 0, peeked_output = 0;
     for (int attempt = 0; attempt < 8192; ++attempt) {
         mc_host_drive_options_v1 options = MC_HOST_INIT(mc_host_drive_options_v1);
         options.max_ticks = 128;
@@ -2985,6 +2985,16 @@ static void verify_replay(const mc_host_api_v1 *api, const mc_host_vm_api_v1 *vm
         if (op_status.state == MC_HOST_OP_READY)
             break;
         need(op_status.state == MC_HOST_OP_PENDING, "recorded command stays pending");
+        /* Watching a command is not an input: the replay below never peeks and
+         * still ends in the same machine, byte for byte. */
+        uint8_t peeked[512];
+        mc_host_buffer_v1 peek_buffer = {peeked, sizeof(peeked), 0};
+        uint64_t peek_copied = 0;
+        check(op_api->peek(runtime, operation, 1, 0, &peek_buffer, &peek_copied, NULL),
+              "peek at the recorded command");
+        ++peeks;
+        if (peek_copied > 0)
+            peeked_output = 1;
         mc_host_handle_t event = 0;
         mc_host_effect_info_v1 info = MC_HOST_INIT(mc_host_effect_info_v1);
         mc_host_result_t next = effect_api->next(runtime, recorded, 0, &event, &info, NULL);
@@ -2996,6 +3006,7 @@ static void verify_replay(const mc_host_api_v1 *api, const mc_host_vm_api_v1 *vm
     }
     need(op_status.state == MC_HOST_OP_READY && answered == 2 && ambient_replaced,
          "recorded command fetches twice across an ambient change");
+    need(peeks >= 2 && peeked_output, "the recorded command was watched while it ran");
     char recorded_stdout[1024], replayed_stdout[1024];
     exec_stdout(op_api, runtime, operation, recorded_stdout, sizeof(recorded_stdout));
     need(strstr(recorded_stdout, "1800000000") != NULL &&
@@ -3028,7 +3039,10 @@ static void verify_replay(const mc_host_api_v1 *api, const mc_host_vm_api_v1 *vm
         if (applied.direction == MC_HOST_TRANSCRIPT_ATTACH_UPDATE)
             check(attachment_api->vm_attach_update(runtime, replayed, plan, NULL),
                   "repeat the attachment update at its tick");
-        if (started != 0) {
+        need((started != 0) == (applied.direction == MC_HOST_TRANSCRIPT_OPERATION_START ||
+                                applied.direction == MC_HOST_TRANSCRIPT_REQUEST),
+             "a replayed entry returns a handle exactly when it starts or leases something");
+        if (applied.direction == MC_HOST_TRANSCRIPT_OPERATION_START) {
             need(replayed_operation == 0, "the recording starts two operations");
             if (replayed_write == 0)
                 replayed_write = started;
@@ -3078,6 +3092,7 @@ static void verify_replay(const mc_host_api_v1 *api, const mc_host_vm_api_v1 *vm
                      runtime, diverging, (mc_host_bytes_v1){log.frames[index], log.lengths[index]},
                      &started, NULL) == MC_HOST_REPLAY_DIVERGED,
                  "a request the guest did not issue is a divergence");
+            log.frames[index][log.lengths[index] - 1] ^= 1;
             diverged = 1;
         } else {
             check(effect_api->transcript_replay(
@@ -3105,6 +3120,217 @@ static void verify_replay(const mc_host_api_v1 *api, const mc_host_vm_api_v1 *vm
                                        NULL) == MC_HOST_UNSUPPORTED,
          "replay is refused for a VM that reads the machine clock");
     check(vm_api->vm_close(runtime, vm, NULL), "close machine-clock replay VM");
+
+    /* A replay that stops part way leaves an ordinary VM. The effect the
+     * recording had leased is answered through the handle the replay returned,
+     * and the guest carries on from there. */
+    mc_host_handle_t continued =
+        restore_for_replay(vm_api, runtime, kernel, plan, origin, origin_info.length, manifest,
+                           manifest_buffer.required);
+    mc_host_handle_t continued_write = 0, continued_command = 0, leased = 0;
+    for (size_t index = 0; index < log.count && leased == 0; ++index) {
+        mc_host_wire_effect_transcript_entry entry;
+        need(mc_host_wire_decode_effect_transcript_entry(log.frames[index], log.lengths[index],
+                                                         &entry) == MC_HOST_WIRE_OK,
+             "decode entry to continue from");
+        mc_host_handle_t out = 0;
+        check(effect_api->transcript_replay(
+                  runtime, continued, (mc_host_bytes_v1){log.frames[index], log.lengths[index]},
+                  &out, NULL),
+              "apply entry before continuing");
+        if (entry.direction == MC_HOST_TRANSCRIPT_ATTACH_UPDATE)
+            check(attachment_api->vm_attach_update(runtime, continued, plan, NULL),
+                  "repeat the attachment update before continuing");
+        if (entry.direction == MC_HOST_TRANSCRIPT_OPERATION_START) {
+            if (continued_write == 0)
+                continued_write = out;
+            else
+                continued_command = out;
+        }
+        if (entry.direction == MC_HOST_TRANSCRIPT_REQUEST)
+            leased = out;
+    }
+    need(leased != 0 && continued_write != 0 && continued_command != 0,
+         "the replay returns a handle for the effect it leased");
+    /* The recording closed its script write before it started the command. */
+    check(op_api->poll(runtime, continued_write, &op_status, NULL),
+          "poll the continued script write");
+    need(op_status.state == MC_HOST_OP_READY, "the continued script write is complete");
+    check(op_api->close(runtime, continued_write, NULL), "close the continued script write");
+    mc_host_effect_info_v1 leased_info = MC_HOST_INIT(mc_host_effect_info_v1);
+    check(effect_api->info(runtime, leased, &leased_info, NULL),
+          "this runtime knows the effect the replay leased");
+    need(leased_info.kind == MC_HOST_EVENT_HTTP_REQUEST, "the replayed lease keeps its kind");
+    answer_http(effect_api, runtime, leased, leased_info.kind);
+    int continued_answers = 1;
+    for (int attempt = 0; attempt < 8192; ++attempt) {
+        mc_host_drive_options_v1 options = MC_HOST_INIT(mc_host_drive_options_v1);
+        options.max_ticks = 128;
+        options.stop_mask = MC_HOST_DRIVE_ON_OPERATION | MC_HOST_DRIVE_ON_EFFECT;
+        mc_host_drive_result_v1 driven = MC_HOST_INIT(mc_host_drive_result_v1);
+        check(vm_api->vm_drive(runtime, continued, &options, &driven, NULL),
+              "drive the continued VM");
+        check(op_api->poll(runtime, continued_command, &op_status, NULL),
+              "poll the continued command");
+        if (op_status.state == MC_HOST_OP_READY)
+            break;
+        mc_host_handle_t event = 0;
+        mc_host_effect_info_v1 info = MC_HOST_INIT(mc_host_effect_info_v1);
+        mc_host_result_t next = effect_api->next(runtime, continued, 0, &event, &info, NULL);
+        if (next == MC_HOST_WOULD_BLOCK)
+            continue;
+        check(next, "lease the continued VM's next request");
+        answer_http(effect_api, runtime, event, info.kind);
+        ++continued_answers;
+    }
+    need(op_status.state == MC_HOST_OP_READY && continued_answers == 2,
+         "the continued VM finishes with one live answer after the replayed one");
+    char continued_stdout[1024];
+    exec_stdout(op_api, runtime, continued_command, continued_stdout, sizeof(continued_stdout));
+    need(strstr(continued_stdout, "a\t200") != NULL && strstr(continued_stdout, "b\t200") != NULL &&
+             strstr(continued_stdout, "replay-done") != NULL,
+         "the continued VM saw both answers");
+    check(vm_api->vm_close(runtime, continued, NULL), "close the continued VM");
+
+    /* A baseline is verified once, when it is imported. A difference against it
+     * is still verified on every restore: a tampered one is refused. */
+    mc_host_handle_t imported = 0;
+    mc_host_snapshot_info_v1 imported_info = MC_HOST_INIT(mc_host_snapshot_info_v1);
+    check(snap_api->baseline_import(runtime, kernel, (mc_host_bytes_v1){origin, origin_info.length},
+                                    &imported, &imported_info, NULL),
+          "import the origin as a baseline");
+    mc_host_handle_t changed =
+        restore_for_replay(vm_api, runtime, kernel, plan, origin, origin_info.length, manifest,
+                           manifest_buffer.required);
+    wire note = filesystem_request(MC_HOST_OP_FS_WRITE, "/tmp/kept", (const uint8_t *)"kept", 4);
+    mc_host_handle_t note_operation = 0;
+    check(op_api->start(runtime, changed, (mc_host_bytes_v1){note.bytes, note.length},
+                        &note_operation, NULL),
+          "change the VM before a difference is taken");
+    finish_operation(vm_api, op_api, runtime, changed, note_operation);
+    mc_host_snapshot_begin_options_v1 delta_capture =
+        MC_HOST_INIT(mc_host_snapshot_begin_options_v1);
+    delta_capture.mode = MC_HOST_SNAPSHOT_INCREMENTAL;
+    delta_capture.baseline = imported;
+    mc_host_handle_t delta_handle = 0;
+    mc_host_snapshot_info_v1 delta_info = MC_HOST_INIT(mc_host_snapshot_info_v1);
+    check(snap_api->begin(runtime, changed, &delta_capture, &delta_handle, &delta_info, NULL),
+          "capture a difference against the imported baseline");
+    need(delta_info.kind == MC_HOST_SNAPSHOT_INCREMENTAL &&
+             delta_info.length < origin_info.length / 2 &&
+             memcmp(delta_info.baseline_id, imported_info.baseline_id, 32) == 0,
+         "the difference is small and names its baseline");
+    uint8_t *delta = snapshot_bytes(snap_api, runtime, delta_handle, delta_info.length);
+    check(snap_api->finish(runtime, delta_handle, NULL), "finish the difference");
+    check(vm_api->vm_close(runtime, changed, NULL), "close the changed VM");
+    mc_host_vm_restore_options_v1 detached = MC_HOST_INIT(mc_host_vm_restore_options_v1);
+    detached.snapshot = (mc_host_bytes_v1){delta, delta_info.length};
+    detached.baseline = (mc_host_bytes_v1){origin, origin_info.length};
+    detached.mode = MC_HOST_RESTORE_DETACHED;
+    mc_host_handle_t from_delta = 0;
+    check(vm_api->vm_restore(runtime, kernel, 0, &detached, &from_delta, NULL),
+          "restore a difference against the imported baseline");
+    char kept[64];
+    guest_stdout(vm_api, op_api, runtime, from_delta, "cat /tmp/kept", kept, sizeof(kept));
+    need(strcmp(kept, "kept") == 0, "the restored difference holds the change");
+    check(vm_api->vm_close(runtime, from_delta, NULL), "close the VM restored from a difference");
+    delta[delta_info.length - 1] ^= 1;
+    from_delta = 0;
+    need(vm_api->vm_restore(runtime, kernel, 0, &detached, &from_delta, NULL) ==
+                 MC_HOST_SNAPSHOT_ERROR &&
+             from_delta == 0,
+         "a tampered difference is refused though its baseline is trusted");
+    free(delta);
+    check(snap_api->baseline_close(runtime, imported, NULL), "close the imported baseline");
+
+    /* A program that is running is part of the machine. A caller who asks for
+     * it may capture the VM with the program running, and the VM restored from
+     * that capture hands the program back and finishes it. */
+    mc_host_handle_t busy =
+        restore_for_replay(vm_api, runtime, kernel, plan, origin, origin_info.length, manifest,
+                           manifest_buffer.required);
+    const char busy_script[] =
+        "local n = 0; for i = 1, 2000000 do n = n + i % 7 end; print('carried', n)";
+    wire busy_write = filesystem_request(MC_HOST_OP_FS_WRITE, "/tmp/busy.luau",
+                                         (const uint8_t *)busy_script, sizeof(busy_script) - 1);
+    mc_host_handle_t busy_operation = 0;
+    check(op_api->start(runtime, busy, (mc_host_bytes_v1){busy_write.bytes, busy_write.length},
+                        &busy_operation, NULL),
+          "write a long program");
+    finish_operation(vm_api, op_api, runtime, busy, busy_operation);
+    wire busy_request = shell_request("luau /tmp/busy.luau");
+    check(op_api->start(runtime, busy, (mc_host_bytes_v1){busy_request.bytes, busy_request.length},
+                        &busy_operation, NULL),
+          "start a long command");
+    mc_host_drive_options_v1 briefly = MC_HOST_INIT(mc_host_drive_options_v1);
+    briefly.max_ticks = 2;
+    mc_host_drive_result_v1 brief = MC_HOST_INIT(mc_host_drive_result_v1);
+    check(vm_api->vm_drive(runtime, busy, &briefly, &brief, NULL), "run the long command part way");
+    check(op_api->poll(runtime, busy_operation, &op_status, NULL), "poll the long command");
+    need(op_status.state == MC_HOST_OP_PENDING, "the long command is still running");
+    mc_host_snapshot_begin_options_v1 carrying = MC_HOST_INIT(mc_host_snapshot_begin_options_v1);
+    carrying.mode = MC_HOST_SNAPSHOT_FULL;
+    mc_host_handle_t carried_handle = 0;
+    mc_host_snapshot_info_v1 carried_info = MC_HOST_INIT(mc_host_snapshot_info_v1);
+    need(snap_api->begin(runtime, busy, &carrying, &carried_handle, &carried_info, NULL) ==
+             MC_HOST_NOT_QUIESCENT,
+         "a running command refuses a snapshot that does not ask to carry it");
+    carrying.flags = MC_HOST_SNAPSHOT_CARRY_OPERATIONS;
+    check(snap_api->begin(runtime, busy, &carrying, &carried_handle, &carried_info, NULL),
+          "capture the VM with the command running");
+    uint8_t *carried = snapshot_bytes(snap_api, runtime, carried_handle, carried_info.length);
+    uint8_t carried_manifest[4096];
+    mc_host_buffer_v1 carried_manifest_buffer = {carried_manifest, sizeof(carried_manifest), 0};
+    check(snap_api->attachment_manifest(runtime, carried_handle, &carried_manifest_buffer, NULL),
+          "read the manifest of the carrying snapshot");
+    mc_host_wire_snapshot_attachment_manifest carried_doc;
+    need(mc_host_wire_decode_snapshot_attachment_manifest(
+             carried_manifest, carried_manifest_buffer.required, &carried_doc) == MC_HOST_WIRE_OK &&
+             carried_doc.operations.count == 1,
+         "the manifest lists the running command");
+    check(snap_api->finish(runtime, carried_handle, NULL), "finish the carrying snapshot");
+    mc_host_handle_t same = 0;
+    check(op_api->carried(runtime, busy, 1, &same, NULL),
+          "the captured VM still answers for its command");
+    need(same == busy_operation, "the captured VM keeps its command's handle");
+    need(op_api->carried(runtime, busy, 2, &same, NULL) == MC_HOST_STALE_HANDLE && same == 0,
+         "there is no second carried operation");
+    char busy_stdout[256], resumed_stdout[256];
+    for (int attempt = 0; attempt < 8192 && op_status.state == MC_HOST_OP_PENDING; ++attempt) {
+        mc_host_drive_options_v1 options = MC_HOST_INIT(mc_host_drive_options_v1);
+        options.max_ticks = 128;
+        options.stop_mask = MC_HOST_DRIVE_ON_OPERATION;
+        mc_host_drive_result_v1 driven = MC_HOST_INIT(mc_host_drive_result_v1);
+        check(vm_api->vm_drive(runtime, busy, &options, &driven, NULL), "finish the long command");
+        check(op_api->poll(runtime, busy_operation, &op_status, NULL), "poll the long command");
+    }
+    exec_stdout(op_api, runtime, busy_operation, busy_stdout, sizeof(busy_stdout));
+    check(vm_api->vm_close(runtime, busy, NULL), "close the captured VM");
+
+    mc_host_handle_t resumed =
+        restore_for_replay(vm_api, runtime, kernel, plan, carried, carried_info.length,
+                           carried_manifest, carried_manifest_buffer.required);
+    mc_host_handle_t resumed_operation = 0;
+    check(op_api->carried(runtime, resumed, 1, &resumed_operation, NULL),
+          "take the running command back from the restored VM");
+    check(op_api->poll(runtime, resumed_operation, &op_status, NULL), "poll the carried command");
+    need(op_status.state == MC_HOST_OP_PENDING, "the carried command is still running");
+    for (int attempt = 0; attempt < 8192 && op_status.state == MC_HOST_OP_PENDING; ++attempt) {
+        mc_host_drive_options_v1 options = MC_HOST_INIT(mc_host_drive_options_v1);
+        options.max_ticks = 128;
+        options.stop_mask = MC_HOST_DRIVE_ON_OPERATION;
+        mc_host_drive_result_v1 driven = MC_HOST_INIT(mc_host_drive_result_v1);
+        check(vm_api->vm_drive(runtime, resumed, &options, &driven, NULL),
+              "finish the carried command");
+        check(op_api->poll(runtime, resumed_operation, &op_status, NULL),
+              "poll the carried command");
+    }
+    exec_stdout(op_api, runtime, resumed_operation, resumed_stdout, sizeof(resumed_stdout));
+    need(strcmp(resumed_stdout, busy_stdout) == 0 &&
+             strstr(resumed_stdout, "carried\t5999997") != NULL,
+         "the carried command ends as it did in the VM that was captured");
+    check(vm_api->vm_close(runtime, resumed, NULL), "close the restored VM");
+    free(carried);
 
     free_log(&log);
     free(recorded_end);
@@ -3624,14 +3850,31 @@ int main(int argc, char **argv) {
                                   &retained_info, NULL) == MC_HOST_RESOURCE_LIMIT &&
              second_baseline == 0,
          "aggregate quota rejects second real baseline");
+    /* Bytes the runtime does not hold are copied for the VM restored from them,
+     * and there is no room for a second copy. The quota is checked before the
+     * bytes are, so that these are not a sound snapshot does not matter. */
+    uint8_t *other = malloc((size_t)full_info.length);
+    need(other != NULL, "allocate a second snapshot");
+    memcpy(other, full, (size_t)full_info.length);
+    other[full_info.length - 1] ^= 1;
     mc_host_vm_restore_options_v1 aggregate_restore = MC_HOST_INIT(mc_host_vm_restore_options_v1);
-    aggregate_restore.snapshot = (mc_host_bytes_v1){full, full_info.length};
+    aggregate_restore.snapshot = (mc_host_bytes_v1){other, full_info.length};
     aggregate_restore.mode = MC_HOST_RESTORE_DETACHED;
     mc_host_handle_t aggregate_vm = 0;
     need(vm_api.vm_restore(aggregate_runtime, aggregate_kernel, 0, &aggregate_restore,
                            &aggregate_vm, NULL) == MC_HOST_RESOURCE_LIMIT &&
              aggregate_vm == 0,
          "aggregate quota rejects restore while baseline is retained");
+    free(other);
+    /* The retained baseline itself is restored from the runtime's own copy, so
+     * it costs the quota nothing more. */
+    aggregate_restore.snapshot = (mc_host_bytes_v1){full, full_info.length};
+    check(vm_api.vm_restore(aggregate_runtime, aggregate_kernel, 0, &aggregate_restore,
+                            &aggregate_vm, NULL),
+          "restore the retained baseline without a second copy");
+    check(vm_api.vm_close(aggregate_runtime, aggregate_vm, NULL),
+          "close the VM restored from the retained baseline");
+    aggregate_vm = 0;
     mc_host_handle_t capture_vm = 0;
     check(vm_api.vm_create(aggregate_runtime, aggregate_kernel, 0, &create, &capture_vm, NULL),
           "boot guest under aggregate quota");

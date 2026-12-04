@@ -682,6 +682,7 @@ pub const EXPORTS = [_]Desc{
     .{ .name = "mc_ctl_exec_start", .variant = "ExecStart", .args = &.{ .{ .name = "request_len", .ty = "u32" } }, .ret = "i32" },
     .{ .name = "mc_ctl_exec_poll", .variant = "ExecPoll", .args = &.{ .{ .name = "job_id", .ty = "u32" } }, .ret = "i32" },
     .{ .name = "mc_ctl_exec_peek", .variant = "ExecPeek", .args = &.{ .{ .name = "job_id", .ty = "u32" } }, .ret = "i32" },
+    .{ .name = "mc_ctl_exec_peek_at", .variant = "ExecPeekAt", .args = &.{ .{ .name = "job_id", .ty = "u32" } }, .ret = "mptr" },
     .{ .name = "mc_ctl_exec_close", .variant = "ExecClose", .args = &.{ .{ .name = "job_id", .ty = "u32" } }, .ret = "i32" },
     .{ .name = "mc_ctl_autocomplete", .variant = "Autocomplete", .args = &.{ .{ .name = "request_len", .ty = "u32" } }, .ret = "i32" },
     .{ .name = "mc_ctl_svc_call_start", .variant = "SvcCallStart", .args = &.{ .{ .name = "request_len", .ty = "u32" } }, .ret = "i32" },

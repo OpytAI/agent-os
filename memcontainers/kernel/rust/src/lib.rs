@@ -2679,25 +2679,33 @@ pub(crate) fn mc_ctl_exec_poll(job_id: u32) -> i32 {
     }
 }
 
-/// Peek a *running* host exec's stdout without finalizing it. Writes the bytes
-/// captured so far to the control buffer (read via `mc_ctl_buf(0)`) and returns
-/// their length; the job keeps running. Lets the host tail a long-running command
-/// (e.g. an agent session emitting framed events) and stream output incrementally.
-/// A negative errno is returned for an unknown job id.
+/// How much a *running* host exec has written to its stdout so far; the job keeps
+/// running. Lets the host tail a long-running command (e.g. an agent session
+/// emitting framed events) and stream output incrementally. A negative errno is
+/// returned for an unknown job id.
+///
+/// A peek only reads. It allocates nothing and writes nothing, the control
+/// buffer included, so the machine is the same whether or not it was peeked and
+/// however often (A7): a host that watches a job and a host that does not hold
+/// the same memory. The bytes are read in place at `mc_ctl_exec_peek_at`.
 pub(crate) fn mc_ctl_exec_peek(job_id: u32) -> i32 {
     let _bkl = sync::lock_kernel();
     unsafe {
-        let jobs = STATE.ctl_jobs();
-        match jobs.get(&job_id) {
-            Some(j) => {
-                let so = j.cap.stdout.borrow();
-                let bytes = so[..].to_vec();
-                let len = bytes.len() as i32;
-                drop(so);
-                *CTL_BUFFER.get() = bytes;
-                len
-            }
+        match STATE.ctl_jobs().get(&job_id) {
+            Some(j) => j.cap.stdout.borrow().len() as i32,
             None => -EINVAL,
+        }
+    }
+}
+
+/// Where the output counted by `mc_ctl_exec_peek` is, or null for an unknown
+/// job id. The address holds until the kernel next runs.
+pub(crate) fn mc_ctl_exec_peek_at(job_id: u32) -> *mut u8 {
+    let _bkl = sync::lock_kernel();
+    unsafe {
+        match STATE.ctl_jobs().get(&job_id) {
+            Some(j) => j.cap.stdout.borrow().as_ptr() as *mut u8,
+            None => core::ptr::null_mut(),
         }
     }
 }

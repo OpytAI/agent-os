@@ -514,6 +514,17 @@ impl Relay {
         Ok(ordinal)
     }
 
+    /// After a snapshot that `count` operations were running across: they hold
+    /// the first `count` positions, and the next operation started takes the one
+    /// after.
+    pub fn operations_carried(&self, count: u64) -> Result<(), u32> {
+        let mut inner = self.inner.lock().map_err(|_| contract::MC_HOST_INTERNAL)?;
+        inner.next_operation = count
+            .checked_add(1)
+            .ok_or(contract::MC_HOST_RESOURCE_LIMIT)?;
+        Ok(())
+    }
+
     /// Mark a snapshot and return to the numbering a restored VM starts with.
     /// A snapshot is taken with no effect in flight, so no live bridge handle
     /// is renumbered.
@@ -565,8 +576,8 @@ impl Relay {
         recorded: u64,
         head: &[u8],
         payload: &[u8],
-    ) -> Result<(), u32> {
-        let (id, socket_handle) = {
+    ) -> Result<(u64, Option<i32>), u32> {
+        let (id, socket, socket_handle) = {
             let mut inner = self.inner.lock().map_err(|_| contract::MC_HOST_INTERNAL)?;
             let index = inner
                 .queue
@@ -588,6 +599,7 @@ impl Relay {
                 .get_mut(&id)
                 .ok_or(contract::MC_HOST_INTERNAL)?;
             event.phase = EventPhase::Leased;
+            let socket = event.socket;
             let socket_handle = if kind == contract::MC_HOST_EVENT_WS_CONNECT {
                 let bytes: [u8; 8] = head
                     .try_into()
@@ -599,13 +611,13 @@ impl Relay {
                     .and_then(|socket| inner.sockets.get(&socket))
                     .and_then(|state| state.native_handle)
             };
-            (id, socket_handle)
+            (id, socket, socket_handle)
         };
         if let Err(error) = self.bind_handle(id, recorded, socket_handle) {
             self.unlease(id);
             return Err(error);
         }
-        Ok(())
+        Ok((id, socket))
     }
 
     pub fn replay_response(
@@ -629,12 +641,14 @@ impl Relay {
         )
     }
 
-    pub fn replay_ack(&self, kind: u32, recorded: u64) -> Result<(), u32> {
+    /// Acknowledge a notice as the recording did. Answers the recorded handle
+    /// of the effect a cancellation notice was about.
+    pub fn replay_ack(&self, kind: u32, recorded: u64) -> Result<Option<u64>, u32> {
         let id = self.bound_event(recorded)?;
         if kind == contract::MC_HOST_EVENT_WS_CLOSE {
-            self.ack_socket_close(id, recorded).map(|_| ())
+            self.ack_socket_close(id, recorded).map(|_| None)
         } else {
-            self.ack_cancelled(id, recorded).map(|_| ())
+            self.ack_cancelled(id, recorded).map(Some)
         }
     }
 

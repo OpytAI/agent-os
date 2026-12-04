@@ -115,6 +115,7 @@ pub const MC_HOST_OUTPUT_ABOVE_HIGH_WATER: u32 = 1;
 pub const MC_HOST_OUTPUT_POISONED: u32 = 2;
 pub const MC_HOST_SNAPSHOT_FULL: u32 = 1;
 pub const MC_HOST_SNAPSHOT_INCREMENTAL: u32 = 2;
+pub const MC_HOST_SNAPSHOT_CARRY_OPERATIONS: u32 = 1;
 pub const MC_HOST_OP_NEW: u32 = 0;
 pub const MC_HOST_OP_PENDING: u32 = 1;
 pub const MC_HOST_OP_READY: u32 = 2;
@@ -1371,7 +1372,42 @@ impl ConnectionIdentity {
     }
 }
 
-/// Non-secret companion metadata for an exact MCSN and its native attachment identities.
+/// One operation that was running when a snapshot was taken: its kind and the kernel job that holds it. The job is in the snapshot; this record is how a restoring host finds it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CarriedOperation {
+    pub kind: u32,
+    pub job: i32,
+}
+
+pub const CARRIED_OPERATION_MSG_ID: u16 = 57;
+pub const CARRIED_OPERATION_VERSION: u8 = 1;
+pub const CARRIED_OPERATION_MAX_FRAME_BYTES: usize = 64;
+impl CarriedOperation {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        ctl_put_u16(&mut out, CARRIED_OPERATION_MSG_ID);
+        out.push(CARRIED_OPERATION_VERSION);
+        ctl_put_u32(&mut out, self.kind);
+        ctl_put_i32(&mut out, self.job);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        if bytes.len() > CARRIED_OPERATION_MAX_FRAME_BYTES { return Err(WireError::TooLarge); }
+        let mut off = 0usize;
+        if ctl_read_u16(bytes, &mut off)? != CARRIED_OPERATION_MSG_ID { return Err(WireError::WrongMessage); }
+        if ctl_read_u8(bytes, &mut off)? != CARRIED_OPERATION_VERSION { return Err(WireError::UnsupportedVersion); }
+        let kind = ctl_read_u32(bytes, &mut off)?;
+        let job = ctl_read_i32(bytes, &mut off)?;
+        if off != bytes.len() { return Err(WireError::TrailingBytes); }
+        Ok(Self {
+            kind,
+            job,
+        })
+    }
+}
+
+/// Non-secret companion metadata for an exact MCSN: its native attachment identities, and the operations that were running in it, in the order they were started.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SnapshotAttachmentManifest {
     pub content_digest: Vec<u8>,
@@ -1381,10 +1417,11 @@ pub struct SnapshotAttachmentManifest {
     pub connections: Vec<ConnectionIdentity>,
     pub policy_digest: Option<Vec<u8>>,
     pub native_net: bool,
+    pub operations: Vec<CarriedOperation>,
 }
 
 pub const SNAPSHOT_ATTACHMENT_MANIFEST_MSG_ID: u16 = 48;
-pub const SNAPSHOT_ATTACHMENT_MANIFEST_VERSION: u8 = 2;
+pub const SNAPSHOT_ATTACHMENT_MANIFEST_VERSION: u8 = 3;
 pub const SNAPSHOT_ATTACHMENT_MANIFEST_MAX_FRAME_BYTES: usize = 1048576;
 impl SnapshotAttachmentManifest {
     pub fn encode(&self) -> Vec<u8> {
@@ -1416,6 +1453,7 @@ impl SnapshotAttachmentManifest {
             None => out.push(0),
         }
         ctl_put_bool(&mut out, self.native_net);
+        ctl_put_message_list(&mut out, &self.operations, |v| v.encode());
         out
     }
 
@@ -1443,6 +1481,7 @@ impl SnapshotAttachmentManifest {
             _ => return Err(WireError::InvalidPresence),
         };
         let native_net = ctl_read_bool(bytes, &mut off)?;
+        let operations = ctl_read_message_list(bytes, &mut off, CarriedOperation::decode)?;
         if off != bytes.len() { return Err(WireError::TrailingBytes); }
         Ok(Self {
             content_digest,
@@ -1452,6 +1491,7 @@ impl SnapshotAttachmentManifest {
             connections,
             policy_digest,
             native_net,
+            operations,
         })
     }
 }
@@ -1776,7 +1816,7 @@ impl EffectTranscriptEntry {
 
 // Native embedder ABI constants.
 pub const MC_HOST_ABI_MAJOR: u16 = 1;
-pub const MC_HOST_ABI_MINOR: u16 = 6;
+pub const MC_HOST_ABI_MINOR: u16 = 7;
 pub const MC_HOST_LAYOUT_HEADER_SIZE: usize = 8;
 pub const MC_HOST_LAYOUT_HEADER_ALIGN: usize = 4;
 pub const MC_HOST_LAYOUT_HEADER_SIZE_OFFSET: usize = 0;
@@ -1954,7 +1994,7 @@ pub const MC_HOST_LAYOUT_SNAPSHOT_BEGIN_OPTIONS_SIZE: usize = 24;
 pub const MC_HOST_LAYOUT_SNAPSHOT_BEGIN_OPTIONS_ALIGN: usize = 8;
 pub const MC_HOST_LAYOUT_SNAPSHOT_BEGIN_OPTIONS_HEADER_OFFSET: usize = 0;
 pub const MC_HOST_LAYOUT_SNAPSHOT_BEGIN_OPTIONS_MODE_OFFSET: usize = 8;
-pub const MC_HOST_LAYOUT_SNAPSHOT_BEGIN_OPTIONS_RESERVED_OFFSET: usize = 12;
+pub const MC_HOST_LAYOUT_SNAPSHOT_BEGIN_OPTIONS_FLAGS_OFFSET: usize = 12;
 pub const MC_HOST_LAYOUT_SNAPSHOT_BEGIN_OPTIONS_BASELINE_OFFSET: usize = 16;
 pub const MC_HOST_LAYOUT_SNAPSHOT_INFO_SIZE: usize = 128;
 pub const MC_HOST_LAYOUT_SNAPSHOT_INFO_ALIGN: usize = 8;
@@ -1995,7 +2035,7 @@ pub const MC_HOST_LAYOUT_OPERATION_STATUS_STATE_OFFSET: usize = 12;
 pub const MC_HOST_LAYOUT_OPERATION_STATUS_ERROR_OFFSET: usize = 16;
 pub const MC_HOST_LAYOUT_OPERATION_STATUS_RESERVED_OFFSET: usize = 20;
 pub const MC_HOST_LAYOUT_OPERATION_STATUS_RESULT_LENGTH_OFFSET: usize = 24;
-pub const MC_HOST_LAYOUT_OPERATION_API_SIZE: usize = 56;
+pub const MC_HOST_LAYOUT_OPERATION_API_SIZE: usize = 64;
 pub const MC_HOST_LAYOUT_OPERATION_API_ALIGN: usize = 8;
 pub const MC_HOST_LAYOUT_OPERATION_API_HEADER_OFFSET: usize = 0;
 pub const MC_HOST_LAYOUT_OPERATION_API_START_OFFSET: usize = 8;
@@ -2004,6 +2044,7 @@ pub const MC_HOST_LAYOUT_OPERATION_API_RESULT_OFFSET: usize = 24;
 pub const MC_HOST_LAYOUT_OPERATION_API_PEEK_OFFSET: usize = 32;
 pub const MC_HOST_LAYOUT_OPERATION_API_CANCEL_OFFSET: usize = 40;
 pub const MC_HOST_LAYOUT_OPERATION_API_CLOSE_OFFSET: usize = 48;
+pub const MC_HOST_LAYOUT_OPERATION_API_CARRIED_OFFSET: usize = 56;
 pub const MC_HOST_LAYOUT_ATTACHMENT_API_SIZE: usize = 56;
 pub const MC_HOST_LAYOUT_ATTACHMENT_API_ALIGN: usize = 8;
 pub const MC_HOST_LAYOUT_ATTACHMENT_API_HEADER_OFFSET: usize = 0;

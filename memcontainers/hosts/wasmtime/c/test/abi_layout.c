@@ -194,7 +194,7 @@ CHECK_FIELD(mc_host_output_api_v1, OUTPUT_API, stats, STATS);
 CHECK_LAYOUT(mc_host_snapshot_begin_options_v1, SNAPSHOT_BEGIN_OPTIONS);
 CHECK_FIELD(mc_host_snapshot_begin_options_v1, SNAPSHOT_BEGIN_OPTIONS, header, HEADER);
 CHECK_FIELD(mc_host_snapshot_begin_options_v1, SNAPSHOT_BEGIN_OPTIONS, mode, MODE);
-CHECK_FIELD(mc_host_snapshot_begin_options_v1, SNAPSHOT_BEGIN_OPTIONS, reserved, RESERVED);
+CHECK_FIELD(mc_host_snapshot_begin_options_v1, SNAPSHOT_BEGIN_OPTIONS, flags, FLAGS);
 CHECK_FIELD(mc_host_snapshot_begin_options_v1, SNAPSHOT_BEGIN_OPTIONS, baseline, BASELINE);
 
 CHECK_LAYOUT(mc_host_snapshot_info_v1, SNAPSHOT_INFO);
@@ -287,5 +287,6 @@ CHECK_FIELD(mc_host_operation_api_v1, OPERATION_API, result, RESULT);
 CHECK_FIELD(mc_host_operation_api_v1, OPERATION_API, peek, PEEK);
 CHECK_FIELD(mc_host_operation_api_v1, OPERATION_API, cancel, CANCEL);
 CHECK_FIELD(mc_host_operation_api_v1, OPERATION_API, close, CLOSE);
+CHECK_FIELD(mc_host_operation_api_v1, OPERATION_API, carried, CARRIED);
 
 int main(void) { return 0; }

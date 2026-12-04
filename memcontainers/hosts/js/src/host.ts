@@ -1101,7 +1101,11 @@ export class KernelHost {
     if (!peek) return new Uint8Array(0);
     const len = peek(job);
     if (len < 0) throw ctlErr("exec_peek", "job", len);
-    const ptr = this.ctlBuf(0);
+    if (len === 0) return new Uint8Array(0);
+    // The kernel says where the output is and the host reads it there: a peek copies
+    // nothing inside the machine, so it is not one of its inputs.
+    const ptr = this.ctlFn(this.exports.mc_ctl_exec_peek_at, "mc_ctl_exec_peek_at")(job) >>> 0;
+    if (ptr === 0) throw ctlErr("exec_peek", "job", -1);
     return this.st.mem.read(ptr, len);
   }
 

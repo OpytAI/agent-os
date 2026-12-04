@@ -401,6 +401,8 @@ unsafe extern "C" fn transcript_ack(
     })
 }
 
+// `out_handle` receives the operation an OPERATION_START entry started, or
+// this runtime's handle for the effect a REQUEST entry leased.
 unsafe extern "C" fn transcript_replay(
     runtime: u64,
     vm: u64,

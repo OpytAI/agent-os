@@ -144,7 +144,8 @@ export "mc_ctl_unmount" group="vfs" { arg "path_ptr" type="u32"; arg "path_len" 
 // Start a detached `/bin/sh -c` job, then poll/peek its captured output until done.
 export "mc_ctl_exec_start" group="exec" { arg "request_len" type="u32"; ret "i32"; doc "Start a job from an encoded ExecRequest in the scratch buffer; a job id, or negative errno." }
 export "mc_ctl_exec_poll"  group="exec" { arg "job_id" type="u32"; ret "i32"; doc "Poll a host exec job. 0 means running; >0 is the encoded ExecOutcome byte length in the scratch buffer; negative errno on failure." }
-export "mc_ctl_exec_peek"  group="exec" { arg "job_id" type="u32"; ret "i32"; doc "Copy output captured so far without consuming it." }
+export "mc_ctl_exec_peek"  group="exec" { arg "job_id" type="u32"; ret "i32"; doc "Length of the output a running job has captured so far, or a negative errno. It only reads: nothing is copied and no kernel state changes, so a host may call it at any time without becoming an input of the machine. The bytes are at mc_ctl_exec_peek_at." }
+export "mc_ctl_exec_peek_at" group="exec" { arg "job_id" type="u32"; ret "mptr"; doc "Address of the output a running job has captured so far, or null for an unknown job. It only reads. The address holds until the kernel next runs." }
 export "mc_ctl_exec_close" group="exec" { arg "job_id" type="u32"; ret "i32"; doc "Release a finished job." }
 
 // ── side-effect-free shell autocomplete ─────────────────────────────────────

@@ -5,16 +5,16 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
 
 use embedder_rust::{
-    self as contract, ConnectionAttachment, ConnectionIdentity, ConnectionOrigin,
+    self as contract, CarriedOperation, ConnectionAttachment, ConnectionIdentity, ConnectionOrigin,
     ConnectionPolicyAttachment, EffectEvent, EffectTranscriptEntry, HostCallAttachment,
     LiveAttachmentManifest, SnapshotAttachmentManifest,
 };
 use host::output_queue::{OutputQueue, OutputRecord, OutputStats, QueueSink, LOG, STDERR, STDOUT};
 use host::{
-    inspect_snapshot_bytes, ConnectionCredential, ConnectionPolicyAction, ConnectionPolicyOwner,
-    ConnectionPolicyRule, ConnectionPolicySet, ConnectionRegistry, ControlRetryAction, ExecOptions,
-    HostToolDef, KernelCacheLimit, KernelHost, KernelHostBuilder, KernelModuleCache,
-    NativeCatalogUpdate, RealNet, SnapshotDescription, StreamSink, TickState,
+    ConnectionCredential, ConnectionPolicyAction, ConnectionPolicyOwner, ConnectionPolicyRule,
+    ConnectionPolicySet, ConnectionRegistry, ControlRetryAction, ExecOptions, HostToolDef,
+    KernelCacheLimit, KernelHost, KernelHostBuilder, KernelModuleCache, NativeCatalogUpdate,
+    RealNet, SnapshotDescription, StreamSink, TickState, VerifiedBase,
 };
 use sha2::{Digest, Sha256};
 
@@ -328,6 +328,10 @@ struct EffectRecord {
     event_id: u64,
     kind: u32,
     socket: Option<u64>,
+    /// The handle the VM's relay knows this effect by, when it is not this
+    /// record's own: an effect leased by a replay keeps the handle its
+    /// recording gave it, which belongs to the runtime that recorded it.
+    identity: Option<u64>,
 }
 
 struct SocketRecord {
@@ -398,6 +402,20 @@ impl<T> HandleTable<T> {
             return Err(contract::MC_HOST_STALE_HANDLE);
         }
         Ok((index, slot))
+    }
+
+    fn values(&self) -> impl Iterator<Item = &T> {
+        self.slots.iter().filter_map(|slot| slot.value.as_ref())
+    }
+
+    /// The handle of the first live value that `matches`.
+    fn find(&self, namespace: u16, mut matches: impl FnMut(&T) -> bool) -> Option<u64> {
+        self.slots.iter().enumerate().find_map(|(index, slot)| {
+            slot.value
+                .as_ref()
+                .filter(|value| matches(value))
+                .map(|_| pack_kind(namespace, self.kind, slot.generation, index))
+        })
     }
 
     fn get(&mut self, namespace: u16, handle: u64) -> Result<&T, u32> {
@@ -471,9 +489,12 @@ pub struct VmRecord {
 }
 
 pub struct SnapshotRecord {
-    pub bytes: Vec<u8>,
+    pub bytes: Arc<[u8]>,
     pub attachment_manifest: Vec<u8>,
     kernel_handle: u64,
+    /// For an imported baseline: the check made at import, kept so that no
+    /// capture or restore against the baseline repeats it.
+    verified: Option<VerifiedBase>,
 }
 
 #[derive(Clone, Copy)]
@@ -655,7 +676,14 @@ impl VmRecord {
         Ok(live)
     }
 
-    pub fn snapshot(&self, baseline: Option<&[u8]>, max_bytes: usize) -> Result<Vec<u8>, u32> {
+    /// Capture the VM. With `carry`, operations whose whole state the kernel
+    /// holds may be running; they are captured with the machine.
+    pub fn snapshot(
+        &self,
+        baseline: Option<&VerifiedBase>,
+        max_bytes: usize,
+        carry: bool,
+    ) -> Result<Vec<u8>, u32> {
         let mut host = self.host.try_lock().map_err(|_| contract::MC_HOST_BUSY)?;
         let host = host.as_mut().ok_or(contract::MC_HOST_INVALID_STATE)?;
         let observed = self
@@ -670,7 +698,7 @@ impl VmRecord {
         }
         drop(observed);
         for record in self.live_operations()? {
-            if record.pending()? {
+            if record.pending()? && !(carry && record.kernel_job()?.is_some()) {
                 return Err(contract::MC_HOST_NOT_QUIESCENT);
             }
         }
@@ -697,7 +725,7 @@ impl VmRecord {
         }
         let bytes = match baseline {
             Some(base) => host
-                .snapshot_incremental_bounded(base, max_bytes)
+                .snapshot_incremental_verified(base, max_bytes)
                 .map_err(|error| {
                     if error
                         .downcast_ref::<host::SnapshotLimitExceeded>()
@@ -1568,34 +1596,41 @@ impl RuntimeState {
         let vm = self.vm(vm_handle)?;
         let relay = vm.relay.as_ref().ok_or(contract::MC_HOST_UNSUPPORTED)?;
         let leased = relay.next(mask)?.ok_or(contract::MC_HOST_WOULD_BLOCK)?;
-        let prepared = (|| -> Result<(u64, Option<u64>, bool), u32> {
+        // `socket_handle` is this runtime's handle for the effect's socket and
+        // `socket_identity` the one the relay knows it by. They differ for a
+        // socket a replay opened, which keeps its recorded handle in the relay.
+        let prepared = (|| -> Result<(u64, Option<u64>, Option<u64>, bool), u32> {
             let mut resources = self
                 .resources
                 .lock()
                 .map_err(|_| contract::MC_HOST_INTERNAL)?;
             let mut new_socket = false;
-            let socket_handle = if let Some(bridge_handle) = leased.socket {
+            let (socket_handle, socket_identity) = if let Some(bridge_handle) = leased.socket {
                 match relay.socket_native_handle(bridge_handle)? {
-                    Some(handle) => {
-                        if resources.sockets.get(self.namespace, handle)?.vm != vm_handle {
-                            return Err(contract::MC_HOST_STALE_HANDLE);
-                        }
-                        Some(handle)
+                    Some(identity) => {
+                        let handle = resources
+                            .sockets
+                            .find(self.namespace, |record| {
+                                record.vm == vm_handle && record.bridge_handle == bridge_handle
+                            })
+                            .ok_or(contract::MC_HOST_STALE_HANDLE)?;
+                        (Some(handle), Some(identity))
                     }
                     None if leased.kind == contract::MC_HOST_EVENT_WS_CONNECT => {
                         new_socket = true;
-                        Some(resources.sockets.insert(
+                        let handle = resources.sockets.insert(
                             self.namespace,
                             SocketRecord {
                                 vm: vm_handle,
                                 bridge_handle,
                             },
-                        )?)
+                        )?;
+                        (Some(handle), Some(handle))
                     }
                     None => return Err(contract::MC_HOST_INTERNAL),
                 }
             } else {
-                None
+                (None, None)
             };
             let inserted = resources.effects.insert(
                 self.namespace,
@@ -1604,6 +1639,7 @@ impl RuntimeState {
                     event_id: leased.id,
                     kind: leased.kind,
                     socket: socket_handle,
+                    identity: None,
                 },
             );
             let handle = match inserted {
@@ -1617,16 +1653,16 @@ impl RuntimeState {
                     return Err(error);
                 }
             };
-            Ok((handle, socket_handle, new_socket))
+            Ok((handle, socket_handle, socket_identity, new_socket))
         })();
-        let (handle, socket_handle, new_socket) = match prepared {
+        let (handle, socket_handle, socket_identity, new_socket) = match prepared {
             Ok(value) => value,
             Err(error) => {
                 relay.unlease(leased.id);
                 return Err(error);
             }
         };
-        if let Err(error) = relay.bind_handle(leased.id, handle, socket_handle) {
+        if let Err(error) = relay.bind_handle(leased.id, handle, socket_identity) {
             let mut resources = self
                 .resources
                 .lock()
@@ -1653,23 +1689,29 @@ impl RuntimeState {
         Ok((handle, leased.kind, frame.len() as u64))
     }
 
-    fn effect_record(&self, handle: u64) -> Result<(u64, u64, Arc<Relay>), u32> {
-        let (vm_handle, event_id) = {
+    /// The VM, the relay's event, the handle the relay knows the event by, and
+    /// the relay, for an effect handle of this runtime.
+    fn effect_record(&self, handle: u64) -> Result<(u64, u64, u64, Arc<Relay>), u32> {
+        let (vm_handle, event_id, identity) = {
             let mut resources = self
                 .resources
                 .lock()
                 .map_err(|_| contract::MC_HOST_INTERNAL)?;
             let record = resources.effects.get(self.namespace, handle)?;
-            (record.vm, record.event_id)
+            (
+                record.vm,
+                record.event_id,
+                record.identity.unwrap_or(handle),
+            )
         };
         let vm = self.vm(vm_handle)?;
         let relay = Arc::clone(vm.relay.as_ref().ok_or(contract::MC_HOST_INTERNAL)?);
-        Ok((vm_handle, event_id, relay))
+        Ok((vm_handle, event_id, identity, relay))
     }
 
     pub fn effect_frame(&self, handle: u64) -> Result<Vec<u8>, u32> {
-        let (vm, event_id, relay) = self.effect_record(handle)?;
-        let (kind, payload) = relay.event(event_id, handle)?;
+        let (vm, event_id, identity, relay) = self.effect_record(handle)?;
+        let (kind, payload) = relay.event(event_id, identity)?;
         let socket = self
             .resources
             .lock()
@@ -1690,8 +1732,8 @@ impl RuntimeState {
     }
 
     pub fn effect_info(&self, handle: u64) -> Result<(u32, u64), u32> {
-        let (vm, event_id, relay) = self.effect_record(handle)?;
-        let (kind, payload) = relay.event(event_id, handle)?;
+        let (vm, event_id, identity, relay) = self.effect_record(handle)?;
+        let (kind, payload) = relay.event(event_id, identity)?;
         let socket = self
             .resources
             .lock()
@@ -1738,8 +1780,8 @@ impl RuntimeState {
     }
 
     pub fn effect_release(&self, handle: u64) -> Result<(), u32> {
-        let (_, event_id, relay) = self.effect_record(handle)?;
-        relay.release(event_id, handle)?;
+        let (_, event_id, identity, relay) = self.effect_record(handle)?;
+        relay.release(event_id, identity)?;
         self.resources
             .lock()
             .map_err(|_| contract::MC_HOST_INTERNAL)?
@@ -1749,8 +1791,8 @@ impl RuntimeState {
     }
 
     pub fn effect_respond(&self, handle: u64, kind: u32, response: EffectBody) -> Result<(), u32> {
-        let (_, event_id, relay) = self.effect_record(handle)?;
-        relay.respond(event_id, handle, kind, response)?;
+        let (_, event_id, identity, relay) = self.effect_record(handle)?;
+        relay.respond(event_id, identity, kind, response)?;
         self.resources
             .lock()
             .map_err(|_| contract::MC_HOST_INTERNAL)?
@@ -1760,7 +1802,7 @@ impl RuntimeState {
     }
 
     pub fn effect_cancel(&self, handle: u64) -> Result<(), u32> {
-        let (_, event_id, relay) = self.effect_record(handle)?;
+        let (_, event_id, identity, relay) = self.effect_record(handle)?;
         let kind = self
             .resources
             .lock()
@@ -1777,11 +1819,11 @@ impl RuntimeState {
                 Vec::new()
             },
         };
-        match relay.respond(event_id, handle, kind, response()) {
+        match relay.respond(event_id, identity, kind, response()) {
             Ok(()) => {}
             Err(error) if error == contract::MC_HOST_INVALID_STATE => {
-                relay.response_abort(event_id, handle)?;
-                relay.respond(event_id, handle, kind, response())?;
+                relay.response_abort(event_id, identity)?;
+                relay.respond(event_id, identity, kind, response())?;
             }
             Err(error) => return Err(error),
         }
@@ -1800,18 +1842,18 @@ impl RuntimeState {
         response: EffectBody,
         declared_body_len: usize,
     ) -> Result<(), u32> {
-        let (_, event_id, relay) = self.effect_record(handle)?;
-        relay.response_begin(event_id, handle, kind, response, declared_body_len)
+        let (_, event_id, identity, relay) = self.effect_record(handle)?;
+        relay.response_begin(event_id, identity, kind, response, declared_body_len)
     }
 
     pub fn effect_response_write(&self, handle: u64, chunk: &[u8]) -> Result<(), u32> {
-        let (_, event_id, relay) = self.effect_record(handle)?;
-        relay.response_write(event_id, handle, chunk)
+        let (_, event_id, identity, relay) = self.effect_record(handle)?;
+        relay.response_write(event_id, identity, chunk)
     }
 
     pub fn effect_response_finish(&self, handle: u64) -> Result<(), u32> {
-        let (_, event_id, relay) = self.effect_record(handle)?;
-        relay.response_finish(event_id, handle)?;
+        let (_, event_id, identity, relay) = self.effect_record(handle)?;
+        relay.response_finish(event_id, identity)?;
         self.resources
             .lock()
             .map_err(|_| contract::MC_HOST_INTERNAL)?
@@ -1821,12 +1863,12 @@ impl RuntimeState {
     }
 
     pub fn effect_response_abort(&self, handle: u64) -> Result<(), u32> {
-        let (_, event_id, relay) = self.effect_record(handle)?;
-        relay.response_abort(event_id, handle)
+        let (_, event_id, identity, relay) = self.effect_record(handle)?;
+        relay.response_abort(event_id, identity)
     }
 
     pub fn effect_ack(&self, handle: u64) -> Result<(), u32> {
-        let (_, event_id, relay) = self.effect_record(handle)?;
+        let (_, event_id, identity, relay) = self.effect_record(handle)?;
         let (kind, socket) = {
             let mut resources = self
                 .resources
@@ -1836,7 +1878,7 @@ impl RuntimeState {
             (record.kind, record.socket)
         };
         if kind == contract::MC_HOST_EVENT_WS_CLOSE {
-            relay.ack_socket_close(event_id, handle)?;
+            relay.ack_socket_close(event_id, identity)?;
             let mut resources = self
                 .resources
                 .lock()
@@ -1847,13 +1889,19 @@ impl RuntimeState {
                 .remove(self.namespace, socket.ok_or(contract::MC_HOST_INTERNAL)?)?;
             return Ok(());
         }
-        let original_handle = relay.ack_cancelled(event_id, handle)?;
+        let original_handle = relay.ack_cancelled(event_id, identity)?;
         let mut resources = self
             .resources
             .lock()
             .map_err(|_| contract::MC_HOST_INTERNAL)?;
         resources.effects.remove(self.namespace, handle)?;
-        resources.effects.remove(self.namespace, original_handle)?;
+        let original = resources
+            .effects
+            .find(self.namespace, |record| {
+                record.identity == Some(original_handle)
+            })
+            .unwrap_or(original_handle);
+        resources.effects.remove(self.namespace, original)?;
         Ok(())
     }
 
@@ -2156,6 +2204,24 @@ impl RuntimeState {
         {
             return Err(contract::MC_HOST_RESOURCE_LIMIT);
         }
+        // A full snapshot that is byte for byte an imported baseline was checked
+        // when it was imported. Equal bytes need no second check, so the restore
+        // works from the baseline's own copy and its check.
+        let verified: Option<VerifiedBase> = {
+            let full = baseline.unwrap_or(snapshot);
+            let resources = self
+                .resources
+                .lock()
+                .map_err(|_| contract::MC_HOST_INTERNAL)?;
+            let found = resources
+                .baselines
+                .values()
+                .filter(|record| record.kernel_handle == kernel_handle)
+                .filter_map(|record| record.verified.as_ref())
+                .find(|verified| verified.bytes() == full)
+                .cloned();
+            found
+        };
         let capabilities = if mode == contract::MC_HOST_RESTORE_STRICT {
             self.plan_capabilities(plan_handle)?
         } else {
@@ -2174,13 +2240,22 @@ impl RuntimeState {
                     .map_err(|_| contract::MC_HOST_INVALID_ARGUMENT)
             })
             .transpose()?;
+        let mut carried = Vec::new();
         if mode == contract::MC_HOST_RESTORE_STRICT {
             if let Some(bytes) = manifest_bytes {
                 let manifest = SnapshotAttachmentManifest::decode(bytes)
                     .map_err(|_| contract::MC_HOST_INVALID_ARGUMENT)?;
-                let description = inspect_snapshot_bytes(snapshot, baseline)
-                    .map_err(|_| contract::MC_HOST_SNAPSHOT_ERROR)?;
-                if manifest.content_digest != description.content_digest {
+                if manifest.operations.len() > self.limits.max_operations_per_vm {
+                    return Err(contract::MC_HOST_RESOURCE_LIMIT);
+                }
+                carried = manifest.operations.clone();
+                // The manifest names the snapshot by its exact bytes. Whether those
+                // bytes are a sound snapshot is settled by the restore itself.
+                let content_digest = match (&verified, baseline) {
+                    (Some(verified), None) => verified.description().content_digest,
+                    _ => host::snapshot_content_digest(snapshot),
+                };
+                if manifest.content_digest != content_digest {
                     return Err(contract::MC_HOST_SNAPSHOT_ERROR);
                 }
                 let mut routes = BTreeMap::new();
@@ -2237,11 +2312,21 @@ impl RuntimeState {
         }) {
             return Err(contract::MC_HOST_INVALID_ARGUMENT);
         }
-        let transient_bytes = snapshot
-            .len()
-            .checked_add(baseline.map_or(0, |bytes| bytes.len()))
-            .ok_or(contract::MC_HOST_RESOURCE_LIMIT)?;
-        let retained_bytes = baseline.map_or(snapshot.len(), |bytes| bytes.len());
+        // A VM restored from caller bytes keeps a copy of its full snapshot, so
+        // that later captures need not hash it again. A VM restored from an
+        // imported baseline keeps nothing: the baseline holds its bytes and its
+        // check, once, for every VM.
+        let (transient_bytes, retained_bytes) = match (&verified, baseline) {
+            (Some(_), Some(_)) => (snapshot.len(), 0),
+            (Some(_), None) => (0, 0),
+            (None, _) => (
+                snapshot
+                    .len()
+                    .checked_add(baseline.map_or(0, |bytes| bytes.len()))
+                    .ok_or(contract::MC_HOST_RESOURCE_LIMIT)?,
+                baseline.map_or(snapshot.len(), |bytes| bytes.len()),
+            ),
+        };
         let kernel_bytes = {
             let mut resources = self
                 .resources
@@ -2266,8 +2351,12 @@ impl RuntimeState {
             resources.snapshot_bytes += transient_bytes;
             bytes
         };
-        let snapshot: Arc<[u8]> = Arc::from(snapshot);
-        let baseline: Option<Arc<[u8]>> = baseline.map(Arc::from);
+        let incremental = baseline.is_some();
+        let (snapshot, baseline): (Arc<[u8]>, Option<Arc<[u8]>>) = match &verified {
+            Some(verified) if incremental => (Arc::from(snapshot), Some(verified.shared())),
+            Some(verified) => (verified.shared(), None),
+            None => (Arc::from(snapshot), baseline.map(Arc::from)),
+        };
         let output = OutputQueue::new(
             self.limits.max_output_bytes,
             self.limits.max_output_bytes * 3 / 4,
@@ -2310,9 +2399,11 @@ impl RuntimeState {
         if let Some(ambient) = &ambient {
             builder = builder.with_clock(ambient.clock()).with_rng(ambient.rng());
         }
-        let restored = match baseline.as_deref() {
-            Some(base) => builder.restore_incremental(&snapshot, base),
-            None => builder.restore(&snapshot),
+        let restored = match (&verified, baseline.as_deref()) {
+            (Some(verified), Some(_)) => builder.restore_verified(&snapshot, verified),
+            (Some(verified), None) => builder.restore_base(verified),
+            (None, Some(base)) => builder.restore_incremental(&snapshot, base),
+            (None, None) => builder.restore(&snapshot),
         };
         let mut host = match restored {
             Ok(host) => host,
@@ -2375,7 +2466,11 @@ impl RuntimeState {
             relay,
             attachments: Mutex::new(capabilities),
             max_drive_ticks: self.limits.max_drive_ticks,
-            _snapshot_anchor: Some(baseline.unwrap_or(snapshot)),
+            _snapshot_anchor: if verified.is_some() {
+                None
+            } else {
+                Some(baseline.unwrap_or(snapshot))
+            },
         });
         let inserted = {
             let mut resources = self
@@ -2394,7 +2489,64 @@ impl RuntimeState {
         } else {
             self.release_snapshot_charge(transient_bytes - retained_bytes)?;
         }
-        inserted
+        let vm_handle = inserted?;
+        // The operations that were running are in the restored kernel. Give each
+        // a record here, so the caller can ask for them and nothing is orphaned.
+        if let Err(error) = self.adopt_operations(vm_handle, &carried) {
+            let _ = self.cancel_and_close_vm(vm_handle);
+            let _ = self.close_vm(vm_handle);
+            return Err(error);
+        }
+        Ok(vm_handle)
+    }
+
+    fn adopt_operations(&self, vm_handle: u64, carried: &[CarriedOperation]) -> Result<(), u32> {
+        if carried.is_empty() {
+            return Ok(());
+        }
+        let vm = self.vm(vm_handle)?;
+        for (index, operation) in carried.iter().enumerate() {
+            let record = Arc::new(OperationRecord::carried(
+                vm_handle,
+                operation.kind,
+                operation.job,
+                self.limits.max_operation_result_bytes,
+            )?);
+            record.set_ordinal(index as u64 + 1);
+            self.resources
+                .lock()
+                .map_err(|_| contract::MC_HOST_INTERNAL)?
+                .operations
+                .insert(self.namespace, Arc::clone(&record))?;
+            vm.operations
+                .lock()
+                .map_err(|_| contract::MC_HOST_INTERNAL)?
+                .push(Arc::downgrade(&record));
+        }
+        if let Some(relay) = &vm.relay {
+            relay.operations_carried(carried.len() as u64)?;
+        }
+        Ok(())
+    }
+
+    /// The handle of the operation a VM carried across its last snapshot at
+    /// position `ordinal`, counting from one in the order they were started.
+    pub fn carried_operation(&self, vm_handle: u64, ordinal: u64) -> Result<u64, u32> {
+        let vm = self.vm(vm_handle)?;
+        if ordinal == 0 {
+            return Err(contract::MC_HOST_INVALID_ARGUMENT);
+        }
+        let record = vm
+            .live_operations()?
+            .into_iter()
+            .find(|record| record.ordinal() == ordinal)
+            .ok_or(contract::MC_HOST_STALE_HANDLE)?;
+        self.resources
+            .lock()
+            .map_err(|_| contract::MC_HOST_INTERNAL)?
+            .operations
+            .find(self.namespace, |candidate| Arc::ptr_eq(candidate, &record))
+            .ok_or(contract::MC_HOST_STALE_HANDLE)
     }
 
     /// Fork through the same full-MCSN and strict-restore path as an external
@@ -2403,7 +2555,7 @@ impl RuntimeState {
     pub fn fork_vm(&self, source_handle: u64) -> Result<u64, u32> {
         let source = self.vm(source_handle)?;
         let (snapshot_handle, _, source_attachments) =
-            self.begin_snapshot_inner(source_handle, None)?;
+            self.begin_snapshot_inner(source_handle, None, false)?;
         let result = (|| {
             let snapshot = self.snapshot_record(snapshot_handle)?;
             let plan_handle = if let Some(mut plan) = source_attachments {
@@ -2474,11 +2626,14 @@ impl RuntimeState {
         if bytes.is_empty() || bytes.len() > self.limits.max_snapshot_bytes {
             return Err(contract::MC_HOST_RESOURCE_LIMIT);
         }
-        let description =
-            inspect_snapshot_bytes(bytes, None).map_err(|_| contract::MC_HOST_SNAPSHOT_ERROR)?;
-        if description.incremental {
+        if host::snapshot_is_incremental(bytes).map_err(|_| contract::MC_HOST_SNAPSHOT_ERROR)? {
             return Err(contract::MC_HOST_INVALID_ARGUMENT);
         }
+        // The one full check of these bytes. Every capture and restore against
+        // the baseline afterwards relies on it.
+        let verified =
+            VerifiedBase::verify(Arc::from(bytes)).map_err(|_| contract::MC_HOST_SNAPSHOT_ERROR)?;
+        let description = verified.description();
         let mut resources = self
             .resources
             .lock()
@@ -2502,9 +2657,10 @@ impl RuntimeState {
             .checked_add(1)
             .ok_or(contract::MC_HOST_RESOURCE_LIMIT)?;
         let record = Arc::new(SnapshotRecord {
-            bytes: bytes.to_vec(),
+            bytes: verified.shared(),
             attachment_manifest: Vec::new(),
             kernel_handle,
+            verified: Some(verified),
         });
         match resources.baselines.insert(self.namespace, record) {
             Ok(handle) => {
@@ -2547,8 +2703,10 @@ impl RuntimeState {
         &self,
         vm_handle: u64,
         baseline_handle: Option<u64>,
+        carry: bool,
     ) -> Result<(u64, SnapshotDescription), u32> {
-        let (handle, description, _) = self.begin_snapshot_inner(vm_handle, baseline_handle)?;
+        let (handle, description, _) =
+            self.begin_snapshot_inner(vm_handle, baseline_handle, carry)?;
         Ok((handle, description))
     }
 
@@ -2556,6 +2714,7 @@ impl RuntimeState {
         &self,
         vm_handle: u64,
         baseline_handle: Option<u64>,
+        carry: bool,
     ) -> Result<(u64, SnapshotDescription, Option<PlanRecord>), u32> {
         let vm = self.vm(vm_handle)?;
         let baseline = match baseline_handle {
@@ -2598,16 +2757,34 @@ impl RuntimeState {
             .map_err(|_| contract::MC_HOST_INTERNAL)?;
         let live_manifest = live_manifest(attachments.as_ref());
         let bytes = vm.snapshot(
-            baseline.as_ref().map(|record| record.bytes.as_slice()),
+            baseline
+                .as_ref()
+                .and_then(|record| record.verified.as_ref()),
             self.limits.max_snapshot_bytes.min(reservation.reserved),
+            carry,
         )?;
-        let description = inspect_snapshot_bytes(
-            &bytes,
-            baseline.as_ref().map(|record| record.bytes.as_slice()),
-        )
-        .map_err(|_| contract::MC_HOST_SNAPSHOT_ERROR)?;
+        // The capture wrote this header from the image it had in hand; there is
+        // nothing to find out by rebuilding the image and hashing it again.
+        let description =
+            host::describe_capture(&bytes).map_err(|_| contract::MC_HOST_SNAPSHOT_ERROR)?;
         if let Some(relay) = &vm.relay {
             relay.mark_snapshot(&description.content_digest)?;
+        }
+        // The operations still running are in the capture. A VM restored from
+        // it numbers them from one in the order they were started, so this VM
+        // does the same now: the two then call every operation alike.
+        let mut carried = Vec::new();
+        for record in vm.live_operations()? {
+            if let Some(job) = record.kernel_job()? {
+                carried.push(CarriedOperation {
+                    kind: record.kind,
+                    job,
+                });
+                record.set_ordinal(carried.len() as u64);
+            }
+        }
+        if let Some(relay) = &vm.relay {
+            relay.operations_carried(carried.len() as u64)?;
         }
         let mut resources = self
             .resources
@@ -2625,6 +2802,7 @@ impl RuntimeState {
             native_net: live_manifest.native_net,
             policy_digest: live_manifest.policy_digest,
             connections: live_manifest.connections,
+            operations: carried,
         }
         .encode();
         if attachment_manifest.len() > contract::SNAPSHOT_ATTACHMENT_MANIFEST_MAX_FRAME_BYTES
@@ -2633,9 +2811,10 @@ impl RuntimeState {
             return Err(contract::MC_HOST_RESOURCE_LIMIT);
         }
         let record = Arc::new(SnapshotRecord {
-            bytes,
+            bytes: bytes.into(),
             attachment_manifest,
             kernel_handle: vm.kernel_handle,
+            verified: None,
         });
         let handle = resources.snapshots.insert(self.namespace, record)?;
         resources.snapshot_bytes -= reservation.reserved - length;
@@ -3129,21 +3308,70 @@ impl RuntimeState {
         }
         match entry.direction {
             contract::MC_HOST_TRANSCRIPT_REQUEST => {
-                relay.replay_request(entry.kind, identity, &entry.head, &entry.body)?
+                let (event_id, bridge_handle) =
+                    relay.replay_request(entry.kind, identity, &entry.head, &entry.body)?;
+                // The recorded handle belongs to the runtime that recorded it.
+                // Give the lease one of this runtime's, so that a caller who
+                // stops replaying here can answer it like any other.
+                let mut resources = self
+                    .resources
+                    .lock()
+                    .map_err(|_| contract::MC_HOST_INTERNAL)?;
+                let socket = match bridge_handle {
+                    Some(bridge_handle) if entry.kind == contract::MC_HOST_EVENT_WS_CONNECT => {
+                        Some(resources.sockets.insert(
+                            self.namespace,
+                            SocketRecord {
+                                vm: vm_handle,
+                                bridge_handle,
+                            },
+                        )?)
+                    }
+                    Some(bridge_handle) => resources.sockets.find(self.namespace, |record| {
+                        record.vm == vm_handle && record.bridge_handle == bridge_handle
+                    }),
+                    None => None,
+                };
+                return resources.effects.insert(
+                    self.namespace,
+                    EffectRecord {
+                        vm: vm_handle,
+                        event_id,
+                        kind: entry.kind,
+                        socket,
+                        identity: Some(identity),
+                    },
+                );
             }
-            contract::MC_HOST_TRANSCRIPT_RESPONSE => relay.replay_response(
-                entry.kind,
-                identity,
-                entry.failed,
-                &entry.head,
-                &entry.body,
-            )?,
+            contract::MC_HOST_TRANSCRIPT_RESPONSE => {
+                relay.replay_response(
+                    entry.kind,
+                    identity,
+                    entry.failed,
+                    &entry.head,
+                    &entry.body,
+                )?;
+                self.forget_replayed(vm_handle, identity, false)?
+            }
             contract::MC_HOST_TRANSCRIPT_WS_INBOUND => {
                 relay.replay_socket_push(identity, &entry.body)?
             }
             contract::MC_HOST_TRANSCRIPT_WS_CLOSE => relay.replay_socket_close(identity)?,
-            contract::MC_HOST_TRANSCRIPT_ACK => relay.replay_ack(entry.kind, identity)?,
-            contract::MC_HOST_TRANSCRIPT_RELEASE => relay.replay_release(identity)?,
+            contract::MC_HOST_TRANSCRIPT_ACK => {
+                let original = relay.replay_ack(entry.kind, identity)?;
+                self.forget_replayed(
+                    vm_handle,
+                    identity,
+                    entry.kind == contract::MC_HOST_EVENT_WS_CLOSE,
+                )?;
+                if let Some(original) = original {
+                    self.forget_replayed(vm_handle, original, false)?;
+                }
+            }
+            contract::MC_HOST_TRANSCRIPT_RELEASE => {
+                relay.replay_release(identity)?;
+                self.forget_replayed(vm_handle, identity, false)?
+            }
             contract::MC_HOST_TRANSCRIPT_AMBIENT => {
                 let head: [u8; 24] = entry
                     .head
@@ -3186,6 +3414,26 @@ impl RuntimeState {
             _ => return Err(contract::MC_HOST_INVALID_ARGUMENT),
         }
         Ok(0)
+    }
+
+    /// Drop this runtime's handle for a lease a replay took, now that the
+    /// recording has settled it, and with it the socket the lease closed.
+    fn forget_replayed(&self, vm_handle: u64, identity: u64, with_socket: bool) -> Result<(), u32> {
+        let mut resources = self
+            .resources
+            .lock()
+            .map_err(|_| contract::MC_HOST_INTERNAL)?;
+        let Some(handle) = resources.effects.find(self.namespace, |record| {
+            record.vm == vm_handle && record.identity == Some(identity)
+        }) else {
+            return Ok(());
+        };
+        let socket = resources.effects.get(self.namespace, handle)?.socket;
+        resources.effects.remove(self.namespace, handle)?;
+        if let (true, Some(socket)) = (with_socket, socket) {
+            resources.sockets.remove(self.namespace, socket)?;
+        }
+        Ok(())
     }
 
     pub fn operation_close(&self, handle: u64) -> Result<(), u32> {
