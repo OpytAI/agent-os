@@ -14,7 +14,7 @@ rust_shared_library(
     compile_data = ["mc_host.map"],
     rustc_flags = [
         "-Clink-arg=-Wl,--exclude-libs,ALL",
-        "-Clink-arg=-Wl,--version-script=memcontainers/hosts/wasmtime/c/mc_host.map",
+        "-Clink-arg=-Wl,--version-script=$(execpath mc_host.map)",
     ],
     tags = ["manual"],
     visibility = ["//visibility:public"],
